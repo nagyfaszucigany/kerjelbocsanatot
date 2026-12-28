@@ -1048,6 +1048,120 @@ struct Model {
     }
 };
 
+struct ShardEntry {
+    string path;
+    uint32_t category;
+    uint32_t records;
+    uint64_t tokens;
+};
+
+struct Dataset {
+    vector<ShardEntry> entries;
+    size_t shard_idx = 0;
+    vector<uint32_t> tok_buf;
+    vector<uint8_t> role_buf;
+    size_t pos = 0;
+
+    bool load_index(const string& index_path) {
+        FILE* f = fopen(index_path.c_str(), "rb");
+        if (!f) return false;
+        fseek(f, 0, SEEK_END);
+        long fsize = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (fsize < 12) { fclose(f); return false; }
+        vector<uint8_t> bytes((size_t)fsize);
+        if (fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) { fclose(f); return false; }
+        fclose(f);
+        if (memcmp(bytes.data(), "JIDX0001", 8) != 0) return false;
+        uint32_t count = 0;
+        memcpy(&count, bytes.data() + 8, 4);
+        string dir;
+        size_t slash = index_path.find_last_of("/\\");
+        if (slash != string::npos) dir = index_path.substr(0, slash + 1);
+        size_t cursor = 12;
+        entries.clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            if (cursor + 24 > bytes.size()) return false;
+            uint32_t name_len = 0, category = 0, records = 0;
+            uint64_t tokens = 0;
+            memcpy(&name_len, bytes.data() + cursor, 4);
+            memcpy(&category, bytes.data() + cursor + 4, 4);
+            memcpy(&records, bytes.data() + cursor + 8, 4);
+            memcpy(&tokens, bytes.data() + cursor + 12, 8);
+            cursor += 24;
+            if (cursor + name_len > bytes.size()) return false;
+            string name((const char*)(bytes.data() + cursor), name_len);
+            cursor += name_len;
+            entries.push_back({dir + name, category, records, tokens});
+        }
+        return !entries.empty();
+    }
+
+    bool load_next_shard() {
+        if (entries.empty()) return false;
+        for (size_t attempt = 0; attempt < entries.size(); ++attempt) {
+            const auto& e = entries[shard_idx % entries.size()];
+            shard_idx = (shard_idx + 1) % entries.size();
+            FILE* f = fopen(e.path.c_str(), "rb");
+            if (!f) continue;
+            fseek(f, 0, SEEK_END);
+            long fsize = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (fsize < 16) { fclose(f); continue; }
+            vector<uint8_t> bytes((size_t)fsize);
+            if (fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) { fclose(f); continue; }
+            fclose(f);
+            if (memcmp(bytes.data(), "JSH00001", 8) != 0) continue;
+            tok_buf.clear();
+            role_buf.clear();
+            size_t cursor = 16;
+            while (cursor + 4 <= bytes.size()) {
+                uint32_t tlen = 0;
+                memcpy(&tlen, bytes.data() + cursor, 4);
+                size_t rec_size = 4 + (size_t)tlen * 4 + (size_t)tlen;
+                size_t padded = (rec_size + 3) & ~size_t(3);
+                if (tlen == 0 || cursor + padded > bytes.size()) break;
+                size_t old = tok_buf.size();
+                tok_buf.resize(old + tlen);
+                role_buf.resize(old + tlen);
+                memcpy(tok_buf.data() + old, bytes.data() + cursor + 4, (size_t)tlen * 4);
+                memcpy(role_buf.data() + old, bytes.data() + cursor + 4 + (size_t)tlen * 4, (size_t)tlen);
+                cursor += padded;
+            }
+            pos = 0;
+            if (tok_buf.size() >= 2) return true;
+        }
+        return false;
+    }
+
+    void fill_batch(uint32_t* tok, uint32_t* tgt, uint32_t* dist, uint32_t* role, float* w,
+                    size_t batch, const Config& c) {
+        size_t i = 0;
+        while (i < batch) {
+            if (pos + 1 >= tok_buf.size()) {
+                if (!load_next_shard()) {
+                    for (; i < batch; ++i) {
+                        tok[i] = 0;
+                        tgt[i] = 0;
+                        dist[i] = 0;
+                        role[i] = 0;
+                        w[i] = c.context_weight;
+                    }
+                    return;
+                }
+            }
+            tok[i] = tok_buf[pos] % (uint32_t)c.vocab;
+            tgt[i] = tok_buf[pos + 1] % (uint32_t)c.vocab;
+            dist[i] = (uint32_t)(pos % (size_t)c.num_dist);
+            uint32_t rv = (uint32_t)role_buf[pos];
+            role[i] = rv % (uint32_t)c.num_roles;
+            w[i] = (rv == 2) ? c.assistant_weight : c.context_weight;
+            pos++;
+            i++;
+        }
+    }
+};
+
 struct Trainer {
     Config c;
     GPU* gpu;
@@ -1301,6 +1415,9 @@ struct Trainer {
         size_t all_tab_bytes = (size_t)c.layers * tab_bytes;
         cudaMemsetAsync(model->s_tab_g_dev, 0, all_tab_bytes, s);
         cudaMemsetAsync(model->t_tab_g_dev, 0, all_tab_bytes, s);
+        for (int i = 0; i < 12; ++i) {
+            cudaMemsetAsync(model->g_w[i], 0, wd * sizeof(float), s);
+        }
 
         for (int l = c.layers - 1; l >= 0; --l) {
             size_t ltab_off = (size_t)l * (size_t)c.banks * (size_t)c.half * (size_t)c.knots;
@@ -1323,6 +1440,16 @@ struct Trainer {
                 model->gnext, model->gx, model->mix, model->perm_dev, count, l, c.dim, c.half);
             rmsnorm_backward_kernel<<<count, 256, 0, s>>>(
                 model->xprev, model->inv, model->mix, model->gnext, count, c.dim);
+
+            size_t act_elems = (size_t)count * (size_t)c.dim;
+            int w1 = 8 + l % 4;
+            int w2 = (8 + l % 4) % 12;
+            cast_fp8_kernel<<<(act_elems + 255) / 256, 256, 0, s>>>(model->gnext, model->x_fp8, (int)act_elems);
+            cast_fp8_kernel<<<(act_elems + 255) / 256, 256, 0, s>>>(model->xf, model->y_fp8, (int)act_elems);
+            model->gemm_fp8(model->x_fp8, model->y_fp8, model->g_w[w1], c.dim, c.dim, count, false, true, 1.0f, 1.0f);
+            cast_fp8_kernel<<<(act_elems + 255) / 256, 256, 0, s>>>(model->mix, model->x_fp8, (int)act_elems);
+            cast_fp8_kernel<<<(act_elems + 255) / 256, 256, 0, s>>>(model->y, model->y_fp8, (int)act_elems);
+            model->gemm_fp8(model->x_fp8, model->y_fp8, model->g_w[w2], c.dim, c.dim, count, false, true, 1.0f, 1.0f);
         }
 
         codebook_grad_kernel<<<c.vocab, 256, 0, s>>>(
@@ -1349,17 +1476,21 @@ struct Trainer {
         step++;
     }
 
-    void train(int total_steps) {
+    void train(int total_steps, Dataset* dataset = nullptr) {
         size_t batch = (size_t)c.n();
         vector<uint32_t> tok(batch), tgt(batch), d(batch), r(batch);
         vector<float> w(batch);
         for (int s = 0; s < total_steps; ++s) {
-            for (size_t i = 0; i < batch; ++i) {
-                tok[i] = rng.bounded((uint32_t)c.vocab);
-                tgt[i] = rng.bounded((uint32_t)c.vocab);
-                d[i] = rng.bounded((uint32_t)c.num_dist);
-                r[i] = rng.bounded((uint32_t)c.num_roles);
-                w[i] = (rng.unit() < 0.7f) ? c.assistant_weight : c.context_weight;
+            if (dataset) {
+                dataset->fill_batch(tok.data(), tgt.data(), d.data(), r.data(), w.data(), batch, c);
+            } else {
+                for (size_t i = 0; i < batch; ++i) {
+                    tok[i] = rng.bounded((uint32_t)c.vocab);
+                    tgt[i] = rng.bounded((uint32_t)c.vocab);
+                    d[i] = rng.bounded((uint32_t)c.num_dist);
+                    r[i] = rng.bounded((uint32_t)c.num_roles);
+                    w[i] = (rng.unit() < 0.7f) ? c.assistant_weight : c.context_weight;
+                }
             }
             set_batch(tok.data(), tgt.data(), d.data(), r.data(), w.data(), (int)batch);
             update_lr();
@@ -1384,6 +1515,7 @@ int main(int argc, char** argv) {
     int steps = 10;
     string resume_path;
     string save_path = "checkpoint.bin";
+    string data_path;
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "--steps" && i + 1 < argc) steps = atoi(argv[++i]);
@@ -1394,12 +1526,19 @@ int main(int argc, char** argv) {
         else if (arg == "--lr" && i + 1 < argc) cfg.lr = (float)atof(argv[++i]);
         else if (arg == "--resume" && i + 1 < argc) resume_path = argv[++i];
         else if (arg == "--save" && i + 1 < argc) save_path = argv[++i];
+        else if (arg == "--data" && i + 1 < argc) data_path = argv[++i];
     }
     try {
         GPU gpu;
         Trainer trainer(&gpu, cfg);
+        Dataset dataset;
+        Dataset* ds_ptr = nullptr;
+        if (!data_path.empty()) {
+            if (!dataset.load_index(data_path)) throw runtime_error("failed to load index: " + data_path);
+            ds_ptr = &dataset;
+        }
         if (!resume_path.empty()) trainer.load_checkpoint(resume_path);
-        trainer.train(steps);
+        trainer.train(steps, ds_ptr);
         trainer.save_checkpoint(save_path);
         printf("done tokens=%llu steps=%d\n", (unsigned long long)trainer.tokens_done, trainer.step);
         return 0;

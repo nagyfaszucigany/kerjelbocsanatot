@@ -47,7 +47,7 @@ struct Settings {
 };
 
 enum { Emb, Codes, Bias, Out, Mem, Mid0, Mid1, Dist, Role, Scale, Shift, Count };
-enum { Threads = 256, CodeTile = 64, MaxClusters = 1024 };
+enum { Threads = 256, CodeTile = 64, MaxClusters = 1024, CouplingReplicas = 4 };
 
 static unsigned grid(size_t n, unsigned width = Threads) {
     return static_cast<unsigned>((n + width - 1) / width);
@@ -177,6 +177,45 @@ __device__ void transform(float *x, unsigned dim) {
     else hadamard(x, dim);
 }
 
+__device__ void hadamard_pair(float *x, float *g) {
+    const unsigned thread = threadIdx.x;
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        unsigned i = row_index<true>(thread + 1024 * k);
+        x[i] = hadamard_warp(x[i]);
+        g[i] = hadamard_warp(g[i]);
+    }
+    __syncthreads();
+    unsigned base = (thread >> 5) | ((thread & 31) << 5);
+    float v[8], u[8];
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        unsigned i = row_index<true>(base + 1024 * k);
+        v[k] = hadamard_warp(x[i]);
+        u[k] = hadamard_warp(g[i]);
+    }
+    #pragma unroll
+    for (unsigned step = 1; step < 8; step <<= 1) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned j = 2 * i - (i & (step - 1));
+            float a = v[j], b = v[j + step];
+            float c = u[j], d = u[j + step];
+            v[j] = a + b;
+            v[j + step] = a - b;
+            u[j] = c + d;
+            u[j + step] = c - d;
+        }
+    }
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        unsigned i = row_index<true>(base + 1024 * k);
+        x[i] = v[k] * 0.011048543456039806f;
+        g[i] = u[k] * 0.011048543456039806f;
+    }
+    __syncthreads();
+}
+
 __global__ void assemble(Config c, const Input *input, const Bf *emb, const Bf *dist, const Bf *role, float *x, float *rms) {
     unsigned row = blockIdx.x;
     size_t base = size_t(row) * c.dim;
@@ -244,6 +283,11 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c
     float shift_step = (c.knots - 1) / (c.t_hi - c.t_lo);
     size_t base = size_t(row) * c.dim;
     float span = float(c.layers) * h;
+    if constexpr (Wide) {
+        size_t pitch = size_t(c.layers) * c.banks * h * c.knots;
+        ds += size_t(row % CouplingReplicas) * pitch;
+        dt += size_t(row % CouplingReplicas) * pitch;
+    }
     float vol_grad = 2 * c.vol * det[row] / (span * span);
     for (unsigned i = threadIdx.x; i < c.dim; i += Block) {
         x[row_index<Wide>(i)] = y[base + i];
@@ -252,8 +296,11 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c
     __syncthreads();
     for (unsigned l = c.layers; l-- > 0;) {
         size_t p = size_t(l) * h, b = (size_t(l) * c.banks + bank) * h * c.knots;
-        transform<Wide>(x, c.dim);
-        transform<Wide>(g, c.dim);
+        if constexpr (Wide) hadamard_pair(x, g);
+        else {
+            transform<false>(x, c.dim);
+            transform<false>(g, c.dim);
+        }
         const unsigned *pi = inv + 2 * p;
         for (unsigned i = threadIdx.x; i < c.dim; i += Block) uv[i] = x[row_index<Wide>(pi[i])];
         __syncthreads();
@@ -629,6 +676,20 @@ __device__ float2 update_moment(Parameter p, Settings s, float factor, size_t gr
     return make_float2(w_sq, m_sq);
 }
 
+__global__ void reduce_coupling(float *grad, size_t count) {
+    size_t i = size_t(blockIdx.x) * Threads * 8 + threadIdx.x;
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j, i += Threads) {
+        if (i < count) {
+            float sum = grad[i];
+            #pragma unroll
+            for (unsigned replica = 1; replica < CouplingReplicas; ++replica)
+                sum += grad[replica * count + i];
+            grad[i] = sum;
+        }
+    }
+}
+
 __global__ void optimize_parameters(const Parameter *parameters, Settings s, float *norms, float count) {
     auto grid_group = cooperative_groups::this_grid();
     size_t thread = grid_group.thread_rank();
@@ -892,7 +953,8 @@ struct Backend {
             CU(upload(dst.m, src.momentum, src.len));
             CU(alloc(dst.f, src.len * (src.block + 1) / 2));
             CU(copy_fisher(dst, src.fisher, true));
-            CU(alloc(dst.g, src.len));
+            size_t replicas = c.dim == 8192 && (i == Scale || i == Shift) ? CouplingReplicas : 1;
+            CU(alloc(dst.g, src.len * replicas));
             if (i == Emb || (i >= Out && i <= Role)) {
                 CU(alloc(dst.bf, src.len));
                 pack_bf<<<grid(src.len), Threads, 0, stream>>>(dst.w, dst.bf, src.len);
@@ -1129,6 +1191,10 @@ struct Backend {
     }
 
     int optimize(Settings settings) {
+        if (c.dim == 8192) {
+            reduce_coupling<<<grid(p[Scale].len, Threads * 8), Threads, 0, stream>>>(p[Scale].g, p[Scale].len);
+            reduce_coupling<<<grid(p[Shift].len, Threads * 8), Threads, 0, stream>>>(p[Shift].g, p[Shift].len);
+        }
         CU(cudaMemsetAsync(norms, 0, (1 + Count * 2) * sizeof(float), stream));
         float count = float(parameter_count);
         void *args[] = { &device_parameters, &settings, &norms, &count };
@@ -1149,7 +1215,10 @@ struct Backend {
         std::copy_n(in, count, host_input);
         std::copy_n(mem, size_t(count) * c.latent, host_memory);
         CU(index());
-        if (settings) for (auto param : p) CU(cudaMemsetAsync(param.g, 0, param.len * sizeof(float), stream));
+        if (settings) for (unsigned i = 0; i < Count; ++i) {
+            size_t replicas = c.dim == 8192 && (i == Scale || i == Shift) ? CouplingReplicas : 1;
+            CU(cudaMemsetAsync(p[i].g, 0, p[i].len * replicas * sizeof(float), stream));
+        }
         for (unsigned start = 0; start < count;) {
             bool training = start < training_count;
             unsigned n = std::min(c.tile, (training ? training_count : count) - start);

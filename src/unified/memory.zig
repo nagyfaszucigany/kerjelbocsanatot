@@ -6,30 +6,68 @@ const io = @import("io.zig");
 pub const tables: u32 = 4;
 pub const bucket_bits: u32 = 16;
 pub const bucket_count: u32 = 1 << bucket_bits;
+const memory_version = "JMEM0002";
+const rank_bins = 16;
 
 pub const Slot = struct {
     index: u32,
     distance: u32,
     weight: f32,
     score: f32,
+    similarity: f32,
+};
+
+const Evidence = extern struct {
+    useful: f32 = 0,
+    missed: f32 = 0,
 };
 
 pub const Ranker = struct {
-    weights: [8]f32 = .{ 0.4, 0.6, 0.2, 0.1, 0.1, 0.1, 0.0, 0.0 },
-    lr: f32 = 0.02,
+    evidence: [8][rank_bins]Evidence = @splat(@splat(.{})),
     updates: u64 = 0,
 
-    pub fn score(self: Ranker, features: [8]f32) f32 {
-        var sum: f32 = 0;
-        for (self.weights, features) |w, f| sum += w * f;
-        return 1.0 / (1.0 + @exp(-sum));
+    fn bin(feature: usize, value: f32) usize {
+        const unit = switch (feature) {
+            0 => (value + 1.0) * 0.5,
+            3, 4 => @max(0, value) / (1.0 + @abs(value)),
+            else => value,
+        };
+        return @min(rank_bins - 1, @as(usize, @intFromFloat(math.clamp(unit, 0, 1) * rank_bins)));
+    }
+
+    pub fn score(self: *const Ranker, features: [8]f32) f32 {
+        const similarity = math.clamp((features[0] + 1) * 0.5, 0, 1);
+        const prior = 0.65 * similarity + 0.25 * features[1] + 0.1 * features[2];
+        var useful: f32 = prior * 16;
+        var samples: f32 = 16;
+        for (&self.evidence, features, 0..) |*bins, value, i| {
+            const evidence = bins[bin(i, value)];
+            const total = evidence.useful + evidence.missed;
+            const weight = 1.0 / (1.0 + total / 8.0);
+            useful += evidence.useful * weight;
+            samples += total * weight;
+        }
+        return useful / samples;
     }
 
     pub fn learn(self: *Ranker, features: [8]f32, label: f32) void {
-        const prediction = self.score(features);
-        const residual = label - prediction;
-        for (&self.weights, features) |*w, f| w.* += self.lr * residual * f;
+        for (&self.evidence, features, 0..) |*bins, value, i| {
+            const cell = &bins[bin(i, value)];
+            cell.useful = 0.984375 * cell.useful + label;
+            cell.missed = 0.984375 * cell.missed + (1 - label);
+        }
         self.updates += 1;
+    }
+
+    fn importLegacy(self: *Ranker, weights: [8]f32) void {
+        for (&self.evidence, weights) |*bins, weight| {
+            for (bins, 0..) |*cell, i| {
+                const relative = @as(f32, @floatFromInt(i)) / (rank_bins - 1) - 0.5;
+                const tendency = relative * weight;
+                const prior = 0.5 + 0.5 * tendency / (1 + @abs(tendency));
+                cell.* = .{ .useful = prior, .missed = 1 - prior };
+            }
+        }
     }
 };
 
@@ -119,8 +157,7 @@ pub const Memory = struct {
         var b: u32 = 0;
         while (b < bucket_bits) : (b += 1) {
             const plane = self.planes[base + b * self.dim ..][0..self.dim];
-            var acc: f32 = 0;
-            for (plane, vector) |p, v| acc += p * v;
+            const acc = math.dot(plane, vector);
             if (acc > 0) bits |= @as(u16, 1) << @intCast(b);
         }
         return bits;
@@ -225,8 +262,8 @@ pub const Memory = struct {
             @memset(self.stamp, 0);
             self.stamp_epoch = 1;
         }
-        var candidates: std.ArrayListUnmanaged(u32) = .{};
-        defer candidates.deinit(self.alloc);
+        var candidates: [512]u32 = undefined;
+        var candidate_count: usize = 0;
         var table: usize = 0;
         while (table < tables) : (table += 1) {
             const bits = self.signature(query, table);
@@ -235,20 +272,21 @@ pub const Memory = struct {
                     if (!self.alive[item]) continue;
                     if (self.stamp[item] == self.stamp_epoch) continue;
                     self.stamp[item] = self.stamp_epoch;
-                    candidates.append(self.alloc, item) catch continue;
-                    if (candidates.items.len >= 512) break;
+                    candidates[candidate_count] = item;
+                    candidate_count += 1;
+                    if (candidate_count == candidates.len) break;
                 }
             }
-            if (candidates.items.len >= 512) break;
+            if (candidate_count == candidates.len) break;
         }
         var used: u32 = 0;
-        for (candidates.items) |index| {
+        for (candidates[0..candidate_count]) |index| {
             const latent = self.slab[@as(usize, index) * self.dim ..][0..self.dim];
             const similarity = math.cosine(query, latent);
             const feature = self.features(index, similarity, position, role);
             const score = self.ranker.score(feature);
             if (used < out.len) {
-                out[used] = .{ .index = index, .distance = @intCast(position -| self.pos[index]), .weight = score, .score = score };
+                out[used] = .{ .index = index, .distance = @intCast(position -| self.pos[index]), .weight = 0, .score = score, .similarity = similarity };
                 used += 1;
             } else {
                 var worst: usize = 0;
@@ -256,7 +294,7 @@ pub const Memory = struct {
                     if (slot_value.score < out[worst].score) worst = i;
                 }
                 if (score > out[worst].score) {
-                    out[worst] = .{ .index = index, .distance = @intCast(position -| self.pos[index]), .weight = score, .score = score };
+                    out[worst] = .{ .index = index, .distance = @intCast(position -| self.pos[index]), .weight = 0, .score = score, .similarity = similarity };
                 }
             }
         }
@@ -269,8 +307,8 @@ pub const Memory = struct {
             out[i] = current;
         }
         var total: f32 = 0;
-        for (out[0..used]) |*slot_value| {
-            slot_value.weight = @exp(slot_value.score * 4.0);
+        for (out[0..used], 1..) |*slot_value, rank| {
+            slot_value.weight = 1.0 / @as(f32, @floatFromInt(rank));
             total += slot_value.weight;
         }
         if (total > 0) {
@@ -287,7 +325,9 @@ pub const Memory = struct {
         var slots: [4]Slot = undefined;
         const found = self.recall(vector, position, role, &slots);
         if (found == 0) return 1.0;
-        return 1.0 - slots[0].score;
+        var similarity: f32 = 0;
+        for (slots[0..found]) |slot| similarity = @max(similarity, slot.similarity);
+        return 1.0 - similarity;
     }
 
     pub fn save(self: *Memory, path: []const u8) !void {
@@ -299,12 +339,19 @@ pub const Memory = struct {
         io.putU32(head[8..12], self.count);
         io.putU32(head[12..16], self.cursor);
         io.putU64(head[16..24], self.token_sum);
-        io.putU64(head[24..32], @bitCast(@as(f64, self.ranker.lr)));
+        @memcpy(head[24..32], memory_version);
         try file.writeAll(&head);
         try io.writeF32Array(file, self.slab);
         try io.writeF32Array(file, self.priority);
         try io.writeF32Array(file, self.surprise);
-        try io.writeU32Array(file, @as([*]u32, @ptrCast(self.pos.ptr))[0..self.capacity]);
+        var pos_buf: [4096]u8 = undefined;
+        var pos_start: usize = 0;
+        while (pos_start < self.pos.len) {
+            const take = @min(self.pos.len - pos_start, pos_buf.len / 8);
+            for (self.pos[pos_start..][0..take], 0..) |position, i| io.putU64(pos_buf[i * 8 ..][0..8], position);
+            try file.writeAll(pos_buf[0 .. take * 8]);
+            pos_start += take;
+        }
         var role_buf = try self.alloc.alloc(u32, self.capacity);
         defer self.alloc.free(role_buf);
         for (self.role, 0..) |value, i| role_buf[i] = value;
@@ -313,8 +360,12 @@ pub const Memory = struct {
         defer self.alloc.free(alive_buf);
         for (self.alive, 0..) |value, i| alive_buf[i] = if (value) 1 else 0;
         try io.writeU32Array(file, alive_buf);
-        var weight_buf: [8]f32 = self.ranker.weights;
-        try io.writeF32Array(file, weight_buf[0..]);
+        var rank_header: [8]u8 = undefined;
+        io.putU64(&rank_header, self.ranker.updates);
+        try file.writeAll(&rank_header);
+        for (&self.ranker.evidence) |*bins| {
+            try io.writeF32Array(file, std.mem.bytesAsSlice(f32, std.mem.asBytes(bins)));
+        }
     }
 
     pub fn load(alloc: std.mem.Allocator, path: []const u8, seed: u64) !Memory {
@@ -334,10 +385,25 @@ pub const Memory = struct {
         try io.readF32Array(file, self.slab);
         try io.readF32Array(file, self.priority);
         try io.readF32Array(file, self.surprise);
-        const pos_buf = try alloc.alloc(u32, capacity);
-        defer alloc.free(pos_buf);
-        try io.readU32Array(file, pos_buf);
-        for (pos_buf, 0..) |value, i| self.pos[i] = value;
+        const current = std.mem.eql(u8, head[24..32], memory_version);
+        if (current) {
+            var pos_buf: [4096]u8 = undefined;
+            var pos_start: usize = 0;
+            while (pos_start < self.pos.len) {
+                const take = @min(self.pos.len - pos_start, pos_buf.len / 8);
+                try io.readExact(file, pos_buf[0 .. take * 8]);
+                for (self.pos[pos_start..][0..take], 0..) |*position, i| position.* = io.getU64(pos_buf[i * 8 ..][0..8]);
+                pos_start += take;
+            }
+        } else {
+            const words = try alloc.alloc(u32, capacity);
+            defer alloc.free(words);
+            try io.readU32Array(file, words);
+            for (self.pos[0 .. words.len / 2], 0..) |*position, i| {
+                position.* = @as(u64, words[2 * i]) | (@as(u64, words[2 * i + 1]) << 32);
+            }
+            if (words.len % 2 != 0) self.pos[words.len / 2] = words[words.len - 1];
+        }
         const role_buf = try alloc.alloc(u32, capacity);
         defer alloc.free(role_buf);
         try io.readU32Array(file, role_buf);
@@ -345,9 +411,18 @@ pub const Memory = struct {
         const alive_buf = try alloc.alloc(u32, capacity);
         defer alloc.free(alive_buf);
         try io.readU32Array(file, alive_buf);
-        var weight_buf: [8]f32 = undefined;
-        try io.readF32Array(file, weight_buf[0..]);
-        self.ranker.weights = weight_buf;
+        if (current) {
+            var rank_header: [8]u8 = undefined;
+            try io.readExact(file, &rank_header);
+            self.ranker.updates = io.getU64(&rank_header);
+            for (&self.ranker.evidence) |*bins| {
+                try io.readF32Array(file, std.mem.bytesAsSlice(f32, std.mem.asBytes(bins)));
+            }
+        } else {
+            var weights: [8]f32 = undefined;
+            try io.readF32Array(file, &weights);
+            self.ranker.importLegacy(weights);
+        }
         for (alive_buf, 0..) |value, i| {
             if (value == 1) {
                 self.alive[i] = true;

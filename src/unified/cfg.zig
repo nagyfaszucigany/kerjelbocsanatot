@@ -217,6 +217,9 @@ pub const RunConfig = struct {
     vocab_path: []const u8 = "data/vocab.bin",
     save_dir: []const u8 = "runs/unified",
     resume_run: bool = false,
+    cuda_tile: u32 = 4096,
+    cuda_clusters: u32 = 4,
+    cuda_fp8: bool = false,
     model: ModelConfig = .{},
     train: TrainConfig = .{},
 };

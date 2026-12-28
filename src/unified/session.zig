@@ -26,7 +26,7 @@ pub const Stream = struct {
     gate: mem_mod.SurpriseGate = .{},
     mvec: []f32,
     slots: []mem_mod.Slot,
-    features: [] [8]f32,
+    features: [][8]f32,
     latent: []f32,
     mod: []f32,
     zero: []f32,
@@ -95,7 +95,7 @@ pub const Stream = struct {
         }
         for (self.slots[0..used], 0..) |slot_value, i| {
             const source = self.memory.latentAt(slot_value.index);
-            self.features[i] = self.memory.features(slot_value.index, slot_value.score, self.position, role);
+            self.features[i] = self.memory.features(slot_value.index, slot_value.similarity, self.position, role);
             const weight = slot_value.weight;
             for (self.mvec, source) |*value, item| value.* += item * weight;
         }
@@ -110,6 +110,43 @@ pub const Stream = struct {
         var value = distance + 1;
         while (value > 1 and bucket + 1 < self.c.dist_buckets) : (value >>= 1) bucket += 1;
         return bucket;
+    }
+
+    pub fn resetBatch(self: *Stream, position: u64) void {
+        self.reset();
+        self.position = position;
+        self.bank = 0;
+        self.relational_countdown = 1;
+        self.last_utility = 0;
+    }
+
+    pub fn beginBatch(self: *Stream, role: u8) struct { bank: u32, dist: u32, used: u32 } {
+        const used = self.buildMemoryVector(role, false);
+        return .{ .bank = self.bank, .dist = self.distBucket(used), .used = used };
+    }
+
+    pub fn learnBatch(self: *Stream, used: u32, delta: f32) void {
+        const label: f32 = if (delta > 0) 1 else 0;
+        for (self.features[0..used]) |features| self.memory.ranker.learn(features, label);
+        self.probes += 1;
+        self.last_utility = delta;
+    }
+
+    pub fn commitBatch(self: *Stream, tokens: []const u32, role: u8, encoded: []const f32, probability: f32) void {
+        @memcpy(self.latent, encoded);
+        const last = self.position + tokens.len - 1;
+        const novelty = self.memory.nearestNovelty(self.latent, last, role);
+        const signal = self.gate.evaluate(-@log(probability + 1e-8), novelty);
+        if (self.gate.shouldStore(signal) or self.memory.count < 32) {
+            _ = self.memory.record(self.latent, last, role, signal, signal) catch 0;
+            self.writes += 1;
+        }
+        for (tokens) |token| {
+            self.pushText(token);
+            self.position += 1;
+        }
+        self.relational_countdown -|= @as(u32, @intCast(tokens.len - 1));
+        self.runRelational();
     }
 
     pub fn feed(self: *Stream, net: *net_mod.Net, ws: *net_mod.Work, token: u32, role: u8, target: u32, weight: f32, probe: bool) Feed {

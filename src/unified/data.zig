@@ -320,15 +320,19 @@ pub const Sampler = struct {
     cursor: [cfg.category_names.len]u32 = [_]u32{0} ** cfg.category_names.len,
     order: [cfg.category_names.len]std.ArrayListUnmanaged(u32) = [_]std.ArrayListUnmanaged(u32){.{}} ** cfg.category_names.len,
     epoch: u32 = 0,
-    last: [32]?Sample = [_]?Sample{null} ** 32,
+    last: []?Sample,
 
-    pub fn init(alloc: std.mem.Allocator, dataset: *Dataset, seed: u64) !Sampler {
-        var self = Sampler{ .alloc = alloc, .dataset = dataset, .rng_state = rng.Rng.init(seed) };
+    pub fn init(alloc: std.mem.Allocator, dataset: *Dataset, seed: u64, slots: usize) !Sampler {
+        const last = try alloc.alloc(?Sample, slots);
+        @memset(last, null);
+        var self = Sampler{ .alloc = alloc, .dataset = dataset, .rng_state = rng.Rng.init(seed), .last = last };
+        errdefer self.deinit();
         try self.reshuffle();
         return self;
     }
 
     pub fn deinit(self: *Sampler) void {
+        self.alloc.free(self.last);
         for (&self.order) |*list| list.deinit(self.alloc);
     }
 
@@ -344,20 +348,20 @@ pub const Sampler = struct {
         }
     }
 
-    pub fn next(self: *Sampler, slot: u32, window: u32, continue_chance: f32) Sample {
-        const previous = if (slot < 32) self.last[slot] else null;
+    pub fn next(self: *Sampler, slot: u32, window: u32, overlap: u32, continue_chance: f32) Sample {
+        const previous = self.last[slot];
         if (previous) |prev| {
             if (prev.length >= window and self.rng_state.unit() < continue_chance) {
                 const candidate = Sample{
                     .shard = prev.shard,
                     .record = prev.record,
-                    .offset = prev.offset + window,
+                    .offset = prev.offset + window - overlap,
                     .length = window,
                     .category = prev.category,
                 };
                 const shard_ptr = self.dataset.shard(candidate.shard) catch return self.fresh(slot, window);
                 if (@as(usize, candidate.offset) + window <= shard_ptr.lengths[candidate.record]) {
-                    if (slot < 32) self.last[slot] = candidate;
+                    self.last[slot] = candidate;
                     return candidate;
                 }
             }
@@ -387,7 +391,7 @@ pub const Sampler = struct {
         const element = if (self.order[category].items.len > 0) self.order[category].items[self.cursor[category]] else 0;
         if (self.cursor[category] < self.order[category].items.len) self.cursor[category] += 1;
         const sample = self.dataset.sampleRecord(category, element, window, &self.rng_state);
-        if (slot < 32) self.last[slot] = sample;
+        self.last[slot] = sample;
         return sample;
     }
 };

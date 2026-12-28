@@ -148,6 +148,10 @@ pub const Net = struct {
     t_tab_g: []f32,
 
     pub fn init(alloc: std.mem.Allocator, c: cfg.ModelConfig, seed: u64) !Net {
+        return initStorage(alloc, c, seed, true);
+    }
+
+    pub fn initStorage(alloc: std.mem.Allocator, c: cfg.ModelConfig, seed: u64, gradients: bool) !Net {
         const v: usize = c.vocab;
         const d: usize = c.dim;
         const h: usize = c.half();
@@ -178,17 +182,17 @@ pub const Net = struct {
             .perm_inv = try alloc.alloc(u32, layers * d),
             .src_s = try alloc.alloc(u32, layers * h),
             .src_t = try alloc.alloc(u32, layers * h),
-            .emb_g = try alloc.alloc(f32, v * d),
-            .codebook_g = try alloc.alloc(f32, v * m),
-            .codebook_bias_g = try alloc.alloc(f32, v),
-            .wout_g = try alloc.alloc(f32, d * m),
-            .wmem_g = try alloc.alloc(f32, m * d),
-            .wmid0_g = try alloc.alloc(f32, d * m),
-            .wmid1_g = try alloc.alloc(f32, d * m),
-            .edist_g = try alloc.alloc(f32, @as(usize, c.dist_buckets) * d),
-            .erole_g = try alloc.alloc(f32, @as(usize, c.roles) * d),
-            .s_tab_g = try alloc.alloc(f32, table_len),
-            .t_tab_g = try alloc.alloc(f32, table_len),
+            .emb_g = if (gradients) try alloc.alloc(f32, v * d) else &.{},
+            .codebook_g = if (gradients) try alloc.alloc(f32, v * m) else &.{},
+            .codebook_bias_g = if (gradients) try alloc.alloc(f32, v) else &.{},
+            .wout_g = if (gradients) try alloc.alloc(f32, d * m) else &.{},
+            .wmem_g = if (gradients) try alloc.alloc(f32, m * d) else &.{},
+            .wmid0_g = if (gradients) try alloc.alloc(f32, d * m) else &.{},
+            .wmid1_g = if (gradients) try alloc.alloc(f32, d * m) else &.{},
+            .edist_g = if (gradients) try alloc.alloc(f32, @as(usize, c.dist_buckets) * d) else &.{},
+            .erole_g = if (gradients) try alloc.alloc(f32, @as(usize, c.roles) * d) else &.{},
+            .s_tab_g = if (gradients) try alloc.alloc(f32, table_len) else &.{},
+            .t_tab_g = if (gradients) try alloc.alloc(f32, table_len) else &.{},
         };
         try self.initialize(seed);
         return self;

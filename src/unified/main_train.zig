@@ -2,6 +2,8 @@ const std = @import("std");
 const cfg = @import("cfg.zig");
 const train_mod = @import("train.zig");
 const text_mod = @import("text.zig");
+const checkpoint = @import("checkpoint.zig");
+const options = @import("unified_options");
 
 fn applyOption(rc: *cfg.RunConfig, key: []const u8, value: []const u8) !void {
     if (std.mem.eql(u8, key, "dim")) {
@@ -58,6 +60,12 @@ fn applyOption(rc: *cfg.RunConfig, key: []const u8, value: []const u8) !void {
         rc.train.fisher_damp = try std.fmt.parseFloat(f32, value);
     } else if (std.mem.eql(u8, key, "fisher_decay")) {
         rc.train.fisher_decay = try std.fmt.parseFloat(f32, value);
+    } else if (std.mem.eql(u8, key, "cuda_tile")) {
+        rc.cuda_tile = try std.fmt.parseInt(u32, value, 10);
+    } else if (std.mem.eql(u8, key, "cuda_clusters")) {
+        rc.cuda_clusters = try std.fmt.parseInt(u32, value, 10);
+    } else if (std.mem.eql(u8, key, "fp8")) {
+        rc.cuda_fp8 = std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true");
     } else if (std.mem.eql(u8, key, "resume")) {
         rc.resume_run = std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true");
     } else if (std.mem.eql(u8, key, "mid_weight")) {
@@ -83,7 +91,7 @@ pub fn main() !void {
     if (args.len < 3) {
         stdout.writeAll(
             \\usage: jaide-unified-train <data_dir> <save_dir> [key=value ...]
-            \\keys: dim layers banks knots latent slots window batch threads lr lr_min total_tokens warmup_tokens ckpt_tokens log_every eval_every seed probe_every relational_every clip weight_decay trust fisher_block fisher_damp fisher_decay spectral_every mid_weight vol_weight assistant_weight context_weight resume
+            \\keys: dim layers banks knots latent slots window batch threads lr lr_min total_tokens warmup_tokens ckpt_tokens log_every eval_every seed probe_every relational_every clip weight_decay trust fisher_block fisher_damp fisher_decay spectral_every mid_weight vol_weight assistant_weight context_weight cuda_tile cuda_clusters fp8 resume
             \\
         ) catch {};
         return;
@@ -94,19 +102,27 @@ pub fn main() !void {
     defer alloc.free(vocab_path);
     var rc = cfg.RunConfig{ .data_index = data_index, .vocab_path = vocab_path, .save_dir = args[2] };
     rc.model.vocab = try text_mod.Vocab.peekSize(vocab_path);
-    var i: usize = 3;
-    while (i < args.len) : (i += 1) {
-        const argument = args[i];
+    if (options.cuda) rc.train.batch = 128;
+    for (args[3..]) |argument| {
+        const separator = std.mem.indexOfScalar(u8, argument, '=') orelse continue;
+        if (std.mem.eql(u8, argument[0..separator], "resume"))
+            try applyOption(&rc, "resume", argument[separator + 1 ..]);
+    }
+    const restored = if (rc.resume_run) try checkpoint.readTraining(alloc, rc.save_dir) else null;
+    if (restored) |info| {
+        if (rc.model.vocab != info.model.vocab) return error.ConfigMismatch;
+        rc.model = info.model;
+        rc.train = info.train;
+    }
+    for (args[3..]) |argument| {
         const separator = std.mem.indexOfScalar(u8, argument, '=') orelse continue;
         try applyOption(&rc, argument[0..separator], argument[separator + 1 ..]);
     }
-    const trainer = try train_mod.Trainer.create(alloc, &rc);
-    defer trainer.destroy();
-    i = 3;
-    while (i < args.len) : (i += 1) {
-        const argument = args[i];
-        const separator = std.mem.indexOfScalar(u8, argument, '=') orelse continue;
-        try applyOption(trainer.rc, argument[0..separator], argument[separator + 1 ..]);
+    if (rc.train.batch == 0 or rc.model.window < 2) return error.InvalidBatch;
+    if (restored) |info| {
+        if (!std.meta.eql(info.model, rc.model) or rc.train.fisher_block != info.train.fisher_block) return error.ConfigMismatch;
     }
+    const trainer = try train_mod.Trainer.create(alloc, &rc, if (restored) |info| info.seed else rc.train.seed);
+    defer trainer.destroy();
     try trainer.run();
 }

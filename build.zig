@@ -386,6 +386,10 @@ pub fn build(b: *std.Build) void {
         rtl_step.dependOn(&rtl_install.step);
     }
 
+    const unified_cuda = b.option(bool, "unified-cuda", "Build the unified CUDA trainer") orelse false;
+    const cuda_arch = b.option([]const u8, "cuda-arch", "Unified CUDA architecture") orelse "sm_100";
+    const unified_options = b.addOptions();
+    unified_options.addOption(bool, "cuda", unified_cuda);
     const unified_step = b.step("unified", "Build the unified JAIDE engine binaries");
     const unified_programs = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "jaide-unified-prepare", .path = "src/unified/main_prepare.zig" },
@@ -401,6 +405,32 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         executable.linkLibC();
+        if (std.mem.eql(u8, program.name, "jaide-unified-train")) {
+            executable.root_module.addOptions("unified_options", unified_options);
+            if (unified_cuda) {
+                const compile = b.addSystemCommand(&.{
+                    b.pathJoin(&.{ cuda_prefix, "bin", "nvcc" }),
+                    "-O3",
+                    "-std=c++17",
+                    b.fmt("-arch={s}", .{cuda_arch}),
+                    "-Xcompiler=-fPIC",
+                    "-shared",
+                    "--cudart=shared",
+                    "-Xlinker=-soname=libjaide_unified_cuda.so",
+                    b.fmt("-Xlinker=-rpath={s}", .{b.pathJoin(&.{ cuda_prefix, "lib64" })}),
+                });
+                compile.addFileArg(b.path("src/unified/cuda_backend.cu"));
+                compile.addArgs(&.{ "-L", b.pathJoin(&.{ cuda_prefix, "lib64" }), "-lcublas", "-lcublasLt" });
+                compile.addArg("-o");
+                const library = compile.addOutputFileArg("libjaide_unified_cuda.so");
+                executable.addObjectFile(library);
+                executable.root_module.addRPathSpecial("$ORIGIN");
+                const install_library = b.addInstallFileWithDir(library, .bin, "libjaide_unified_cuda.so");
+                unified_step.dependOn(&install_library.step);
+                b.getInstallStep().dependOn(&install_library.step);
+            }
+        }
+
         const install = b.addInstallArtifact(executable, .{});
         unified_step.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);

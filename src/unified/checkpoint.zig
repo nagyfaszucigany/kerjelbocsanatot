@@ -116,6 +116,18 @@ pub fn readConfig(alloc: std.mem.Allocator, dir: []const u8) !cfg.ModelConfig {
     return cfg.ModelConfig.load(file);
 }
 
+pub fn readTraining(alloc: std.mem.Allocator, dir: []const u8) !struct { model: cfg.ModelConfig, train: cfg.TrainConfig, seed: u64 } {
+    var layout = try Layout.init(alloc, dir);
+    defer layout.deinit(alloc);
+    const file = try io.open(layout.model_path);
+    defer file.close();
+    var head: [40]u8 = undefined;
+    try io.readExact(file, &head);
+    if (!std.mem.eql(u8, head[0..8], magic)) return error.BadCheckpoint;
+    const model = try cfg.ModelConfig.load(file);
+    return .{ .model = model, .train = try cfg.TrainConfig.load(file), .seed = io.getU64(head[32..40]) };
+}
+
 pub fn load(
     alloc: std.mem.Allocator,
     dir: []const u8,

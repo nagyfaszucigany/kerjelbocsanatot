@@ -10,6 +10,9 @@ const session = @import("session.zig");
 const text_mod = @import("text.zig");
 const checkpoint = @import("checkpoint.zig");
 const rng = @import("rng.zig");
+const options = @import("unified_options");
+const cuda = @import("cuda.zig");
+const CudaBatch = @import("cuda_batch.zig").Batch;
 
 pub const Stats = struct {
     loss: f32,
@@ -68,7 +71,8 @@ pub const Trainer = struct {
     orchestrator: *reasoning.Orchestrator,
     streams: []session.Stream,
     works: []net_mod.Work,
-    chaos: *reasoning.Chaos,
+    backend: if (options.cuda) cuda.Backend else void,
+    gpu_batch: if (options.cuda) CudaBatch else void,
     batch: Batch,
     cursor: checkpoint.Cursor,
     generator: rng.Rng,
@@ -82,7 +86,7 @@ pub const Trainer = struct {
     last_checkpoint: u64 = 0,
     stdout: std.fs.File,
 
-    pub fn create(alloc: std.mem.Allocator, rc: *cfg.RunConfig) !*Trainer {
+    pub fn create(alloc: std.mem.Allocator, rc: *cfg.RunConfig, model_seed: u64) !*Trainer {
         const c = rc.model;
         const tc = rc.train;
         const self = try alloc.create(Trainer);
@@ -90,8 +94,8 @@ pub const Trainer = struct {
         self.rc = rc;
         self.vocab = try text_mod.Vocab.load(alloc, rc.vocab_path);
         self.dataset = try data.Dataset.open(alloc, rc.data_index, std.fs.path.dirname(rc.data_index) orelse ".");
-        self.sampler = try data.Sampler.init(alloc, &self.dataset, tc.seed);
-        self.net = try net_mod.Net.init(alloc, c, tc.seed);
+        if (self.dataset.totalTokens() == 0) return error.EmptyTrainingDataset;
+        self.net = try net_mod.Net.initStorage(alloc, c, model_seed, !options.cuda);
         self.sfd = try optim.Sfd.init(alloc, try self.net.registry(alloc), tc, c);
         self.store = try alloc.create(relational.Relational);
         self.store.* = relational.Relational.init(alloc);
@@ -114,34 +118,38 @@ pub const Trainer = struct {
         self.streams = &.{};
         self.works = &.{};
         if (rc.resume_run) {
-            if (checkpoint.load(alloc, rc.save_dir, &self.net, &self.sfd) catch null) |info| {
-                self.cursor = info.cursor;
-                rc.train = info.tc;
-                self.sampler.deinit();
-                self.sampler = try data.Sampler.init(alloc, &self.dataset, info.tc.seed ^ info.cursor.samples);
-                const memory_path = try std.fs.path.join(alloc, &.{ rc.save_dir, checkpoint.memory_file });
-                defer alloc.free(memory_path);
-                if (mem_mod.Memory.load(alloc, memory_path, tc.seed) catch null) |restored| {
-                    self.memory.deinit();
-                    self.memory.* = restored;
-                }
-                const store_path = try std.fs.path.join(alloc, &.{ rc.save_dir, checkpoint.relational_file });
-                defer alloc.free(store_path);
-                self.store.deinit();
-                self.store.* = try relational.Relational.load(alloc, store_path);
-                self.orchestrator.deinit();
-                self.orchestrator.* = try reasoning.Orchestrator.init(alloc, self.store, c.latent, c.banks);
-            }
+            const info = try checkpoint.load(alloc, rc.save_dir, &self.net, &self.sfd);
+            self.cursor = info.cursor;
+            self.last_checkpoint = info.cursor.tokens;
+            self.sfd.steps = info.cursor.steps;
+            const memory_path = try std.fs.path.join(alloc, &.{ rc.save_dir, checkpoint.memory_file });
+            defer alloc.free(memory_path);
+            const restored = try mem_mod.Memory.load(alloc, memory_path, tc.seed);
+            self.memory.deinit();
+            self.memory.* = restored;
+            const store_path = try std.fs.path.join(alloc, &.{ rc.save_dir, checkpoint.relational_file });
+            defer alloc.free(store_path);
+            const restored_store = try relational.Relational.load(alloc, store_path);
+            self.orchestrator.deinit();
+            self.store.deinit();
+            self.store.* = restored_store;
+            self.orchestrator.* = try reasoning.Orchestrator.init(alloc, self.store, c.latent, c.banks);
         }
-        self.chaos = try reasoning.Chaos.create(alloc, 2);
-        self.batch = try Batch.init(alloc, c, rc.train.batch);
-        self.streams = try alloc.alloc(session.Stream, rc.train.batch);
-        self.works = try alloc.alloc(net_mod.Work, rc.train.batch);
-        var slot: u32 = 0;
-        while (slot < rc.train.batch) : (slot += 1) {
-            self.works[slot] = try net_mod.Work.init(alloc, c);
-            self.streams[slot] = try session.Stream.init(alloc, c, &self.vocab, self.memory, self.store, self.orchestrator, slot);
-            self.streams[slot].relational_every = rc.train.relational_every;
+        self.sampler = try data.Sampler.init(alloc, &self.dataset, tc.seed ^ self.cursor.samples, tc.batch);
+        self.streams = try alloc.alloc(session.Stream, tc.batch);
+        if (options.cuda) {
+            self.gpu_batch = try CudaBatch.init(alloc, c, tc.batch);
+            errdefer self.gpu_batch.deinit();
+            self.backend = try cuda.Backend.init(&self.net, &self.sfd, rc, self.gpu_batch.input.len);
+        } else {
+            self.batch = try Batch.init(alloc, c, tc.batch);
+            self.works = try alloc.alloc(net_mod.Work, tc.batch);
+            for (self.works) |*work| work.* = try net_mod.Work.init(alloc, c);
+        }
+        for (self.streams, 0..) |*stream, slot| {
+            stream.* = try session.Stream.init(alloc, c, &self.vocab, self.memory, self.store, self.orchestrator, @intCast(slot));
+            stream.relational_every = rc.train.relational_every;
+            stream.reset();
         }
         return self;
     }
@@ -153,12 +161,16 @@ pub const Trainer = struct {
     }
 
     pub fn deinit(self: *Trainer) void {
-        self.chaos.destroy();
         for (self.streams) |*stream| stream.deinit();
-        for (self.works) |*work| work.deinit();
         self.alloc.free(self.streams);
-        self.alloc.free(self.works);
-        self.batch.deinit();
+        if (options.cuda) {
+            self.backend.deinit();
+            self.gpu_batch.deinit();
+        } else {
+            for (self.works) |*work| work.deinit();
+            self.alloc.free(self.works);
+            self.batch.deinit();
+        }
         self.orchestrator.deinit();
         self.alloc.destroy(self.orchestrator);
         self.memory.deinit();
@@ -196,7 +208,8 @@ pub const Trainer = struct {
         const tc = self.rc.train;
         var slot: u32 = 0;
         while (slot < tc.batch) : (slot += 1) {
-            const sample = self.sampler.next(slot, c.window, 0.5);
+            const sample = self.sampler.next(slot, c.window, 0, 0.5);
+            if (sample.length < 2) continue;
             const view = self.dataset.view(sample) catch continue;
             if (view.tokens.len < 2) continue;
             const doc: u64 = (@as(u64, sample.shard) << 32) | sample.record;
@@ -240,7 +253,9 @@ pub const Trainer = struct {
         const c = self.rc.model;
         const tc = self.rc.train;
         const started = std.time.milliTimestamp();
+        if (options.cuda) return self.stepCuda(started);
         try self.fillBatch();
+        if (self.batch.count == 0) return error.EmptyTrainingBatch;
         self.net.zeroGrads();
         for (0..self.batch.count) |i| {
             const meta = self.batch.meta[i];
@@ -257,12 +272,55 @@ pub const Trainer = struct {
         const grad_norm = self.sfd.clipGrads();
         const lr = optim.lrAt(self.cursor.tokens, tc.lr, tc.lr_min, tc.warmup_tokens, tc.total_tokens);
         self.sfd.step(lr, tc.weight_decay);
-        self.cursor.tokens += self.batch.count;
+        return self.finishStep(self.batch.count, grad_norm, lr, started);
+    }
+
+    fn stepCuda(self: *Trainer, started: i64) !Stats {
+        const c = self.rc.model;
+        const tc = self.rc.train;
+        const batch = &self.gpu_batch;
+        batch.clear(tc.total_tokens - self.cursor.tokens);
+        self.nll_acc = 0;
+        self.mid_acc = 0;
+        self.vol_acc = 0;
+        self.weight_acc = 0;
+        for (self.streams, 0..) |*stream, slot| {
+            if (batch.count == batch.limit) break;
+            const sample = self.sampler.next(@intCast(slot), c.window + 1, 1, 0.5);
+            if (sample.length < 2) continue;
+            const view = self.dataset.view(sample) catch continue;
+            if (view.tokens.len < 2) continue;
+            const doc = (@as(u64, sample.shard) << 32) | sample.record;
+            if (stream.doc_id != doc or stream.position != sample.offset) {
+                stream.resetBatch(sample.offset);
+            }
+            stream.doc_id = doc;
+            stream.doc_offset = sample.offset;
+            const probe = tc.probe_every != 0 and self.cursor.steps % tc.probe_every == 0;
+            batch.add(slot, stream, view.tokens, view.roles, probe, false);
+        }
+        if (batch.count == 0) return error.EmptyTrainingBatch;
+        const count = batch.addProbes();
+        const lr = optim.lrAt(self.cursor.tokens, tc.lr, tc.lr_min, tc.warmup_tokens, tc.total_tokens);
+        const grad_norm = try batch.execute(self.backend, count, &self.sfd, lr, tc.weight_decay);
+        for (batch.output[0..count], batch.input[0..count]) |output, input| {
+            self.nll_acc += output.nll;
+            self.mid_acc += output.mid;
+            self.vol_acc += output.vol;
+            self.weight_acc += input.weight;
+        }
+        batch.commit(self.streams, count);
+        return self.finishStep(count, grad_norm, lr, started);
+    }
+
+    fn finishStep(self: *Trainer, count: usize, grad_norm: f32, lr: f32, started: i64) Stats {
+        const tc = self.rc.train;
+        self.cursor.tokens += count;
         self.cursor.steps += 1;
         self.cursor.samples += tc.batch;
         self.cursor.epoch = self.sampler.epoch;
         const elapsed = @as(f64, @floatFromInt(std.time.milliTimestamp() - started)) / 1000.0;
-        const positions = @as(f32, @floatFromInt(@max(self.batch.count, 1)));
+        const positions = @as(f32, @floatFromInt(count));
         const loss = (self.nll_acc + self.mid_acc + self.vol_acc) / positions;
         self.loss_ema = if (self.loss_ema == 0) loss else 0.98 * self.loss_ema + 0.02 * loss;
         self.mid_ema = 0.98 * self.mid_ema + 0.02 * (self.mid_acc / positions);
@@ -272,7 +330,7 @@ pub const Trainer = struct {
             .nll = if (self.weight_acc > 0) self.nll_acc / self.weight_acc else 0,
             .mid = self.mid_acc / positions,
             .vol = self.vol_acc / positions,
-            .positions = self.batch.count,
+            .positions = count,
             .grad_norm = grad_norm,
             .lr = lr,
             .seconds = @max(elapsed, 1e-6),
@@ -289,6 +347,7 @@ pub const Trainer = struct {
         defer orchestrator.deinit();
         var stream = try session.Stream.init(self.alloc, c, &self.vocab, &eval_memory, &eval_store, &orchestrator, 0);
         defer stream.deinit();
+        if (options.cuda) return self.evaluateCuda(windows, &stream);
         var work = try net_mod.Work.init(self.alloc, c);
         defer work.deinit();
         var total: f64 = 0;
@@ -297,6 +356,7 @@ pub const Trainer = struct {
         var w: u32 = 0;
         while (w < windows) : (w += 1) {
             const sample = self.dataset.sampleRecord(0, w, c.window, &self.generator);
+            if (sample.length < 2) continue;
             const view = self.dataset.view(sample) catch continue;
             if (view.tokens.len < 2) continue;
             stream.reset();
@@ -327,7 +387,38 @@ pub const Trainer = struct {
         return mean_nll;
     }
 
+    fn evaluateCuda(self: *Trainer, windows: u32, stream: *session.Stream) !f32 {
+        const c = self.rc.model;
+        const batch = &self.gpu_batch;
+        var total: f64 = 0;
+        var count: u64 = 0;
+        var hits: u64 = 0;
+        for (0..windows) |w| {
+            const sample = self.dataset.sampleRecord(0, @intCast(w), c.window + 1, &self.generator);
+            if (sample.length < 2) continue;
+            const view = self.dataset.view(sample) catch continue;
+            if (view.tokens.len < 2) continue;
+            stream.resetBatch(sample.offset);
+            batch.clear(c.window);
+            batch.add(0, stream, view.tokens, view.roles, false, true);
+            _ = try batch.execute(self.backend, 0, null, 0, 0);
+            for (batch.output[0..batch.count], batch.input[0..batch.count]) |result, input| {
+                total += result.nll;
+                count += 1;
+                if (result.best == input.target) hits += 1;
+            }
+            const last = batch.count - 1;
+            stream.commitBatch(view.tokens[0..batch.count], @intCast(batch.input[last].role), batch.latent[last * batch.width ..][0..batch.width], batch.output[last].token_prob);
+        }
+        if (count == 0) return 0;
+        const mean: f32 = @floatCast(total / @as(f64, @floatFromInt(count)));
+        const accuracy = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(count));
+        self.emit("eval nll {d:.4} top1 {d:.4} positions {d}\n", .{ mean, accuracy, count });
+        return mean;
+    }
+
     pub fn save(self: *Trainer) !void {
+        if (options.cuda) try self.backend.download(&self.sfd, true);
         try checkpoint.save(self.alloc, self.rc.save_dir, &self.net, &self.sfd, self.rc.train, self.memory, self.store, &self.vocab, self.cursor, self.rc.train.threads);
         self.last_checkpoint = self.cursor.tokens;
     }
@@ -354,7 +445,7 @@ pub const Trainer = struct {
         while (self.cursor.tokens < tc.total_tokens) {
             const stats = try self.step();
             interval_positions += stats.positions;
-            if (self.cursor.steps % tc.log_every == 0) {
+            if (tc.log_every > 0 and self.cursor.steps % tc.log_every == 0) {
                 const now = std.time.milliTimestamp();
                 const elapsed = @as(f64, @floatFromInt(now - last)) / 1000.0;
                 last = now;
@@ -383,7 +474,7 @@ pub const Trainer = struct {
                 self.emit("checkpoint tokens {d} memory {d} relations {d}\n", .{ self.cursor.tokens, self.memory.count, self.store.triples.items.len });
             }
         }
-        try self.save();
+        if (self.last_checkpoint != self.cursor.tokens or self.cursor.steps == 0) try self.save();
         self.emit("training complete tokens {d} loss {d:.4}\n", .{ self.cursor.tokens, self.loss_ema });
     }
 };

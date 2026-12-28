@@ -386,7 +386,9 @@ pub fn build(b: *std.Build) void {
         rtl_step.dependOn(&rtl_install.step);
     }
 
-    const unified_step = b.step("unified", "Build the unified JAIDE engine binaries");
+    const unified_step = b.step("unified", "Build the unified JAIDE engine binaries (CPU)");
+    const unified_cpu_options = b.addOptions();
+    unified_cpu_options.addOption(bool, "cuda", false);
     const unified_programs = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "jaide-unified-prepare", .path = "src/unified/main_prepare.zig" },
         .{ .name = "jaide-unified-train", .path = "src/unified/main_train.zig" },
@@ -401,9 +403,119 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         executable.linkLibC();
+        executable.root_module.addOptions("build_options", unified_cpu_options);
         const install = b.addInstallArtifact(executable, .{});
         unified_step.dependOn(&install.step);
         b.getInstallStep().dependOn(&install.step);
+    }
+
+    // CUDA build of the unified engine: the RSF kernels in src/unified/cuda/kernels.cu are
+    // compiled by nvcc into an object that is linked into the Zig binaries. Not part of the
+    // default install step so that machines without a CUDA toolkit still build everything else.
+    const unified_cuda_arch = b.option([]const u8, "unified-cuda-arch", "nvcc -arch for the unified RSF kernels (sm_100a for B200, sm_90a for H100)") orelse "sm_100a";
+    const unified_cuda_step = b.step("unified-cuda", "Build the unified JAIDE engine binaries with the CUDA RSF kernels");
+    const unified_cuda_options = b.addOptions();
+    unified_cuda_options.addOption(bool, "cuda", true);
+    const rsf_compile = b.addSystemCommand(&.{
+        b.pathJoin(&.{ cuda_prefix, "bin", "nvcc" }),
+        "-std=c++17",
+        "-O3",
+        b.fmt("-arch={s}", .{unified_cuda_arch}),
+        "--use_fast_math",
+        "-Xcompiler=-fPIC",
+        "-Xcompiler=-fno-exceptions",
+        "-Xptxas=-v",
+        "-c",
+    });
+    rsf_compile.addFileArg(b.path("src/unified/cuda/kernels.cu"));
+    rsf_compile.addFileInput(b.path("src/unified/cuda/kernels.h"));
+    rsf_compile.addArg("-o");
+    const rsf_object = rsf_compile.addOutputFileArg("rsf_kernels.o");
+    const unified_cuda_programs = [_]struct { name: []const u8, path: []const u8 }{
+        .{ .name = "jaide-unified-train-cuda", .path = "src/unified/main_train.zig" },
+        .{ .name = "jaide-unified-generate-cuda", .path = "src/unified/main_generate.zig" },
+        .{ .name = "jaide-unified-eval-cuda", .path = "src/unified/main_eval.zig" },
+        .{ .name = "jaide-unified-verify", .path = "src/unified/main_verify.zig" },
+        .{ .name = "jaide-unified-bench", .path = "src/unified/main_bench.zig" },
+    };
+    // Semantic check of the CUDA-mode Zig sources without a CUDA toolkit: compile each
+    // program as an object (unresolved rsf_* externs are fine at this stage).
+    const unified_check_step = b.step("unified-check", "Type-check the unified engine CUDA-mode Zig sources (no nvcc needed)");
+    for (unified_cuda_programs) |program| {
+        const object = b.addObject(.{
+            .name = program.name,
+            .root_source_file = b.path(program.path),
+            .target = target,
+            .optimize = optimize,
+        });
+        object.linkLibC();
+        object.root_module.addOptions("build_options", unified_cuda_options);
+        unified_check_step.dependOn(&object.step);
+    }
+    const unified_check_all = b.addTest(.{
+        .name = "jaide-unified-check-all",
+        .root_source_file = b.path("src/unified/check_all.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    unified_check_all.linkLibC();
+    unified_check_all.root_module.addOptions("build_options", unified_cuda_options);
+    unified_check_all.generated_bin = null; // analysis only: the rsf_* externs are not linkable here
+    unified_check_step.dependOn(&unified_check_all.step);
+
+    // Front-end check of kernels.cu without nvcc: Zig's bundled clang parses CUDA when given
+    // the CUDA headers (e.g. unpacked nvidia-cuda-{nvcc,runtime,cccl}-cu12 wheels) and clang's
+    // own __clang_cuda_*.h wrappers (which Zig strips from its bundle). Host and device sides
+    // are both checked; nothing is linked or run.
+    //   zig build unified-cuda-syntax -Dcuda-prefix=<headers root> -Dclang-cuda-headers=<dir>
+    const clang_cuda_headers = b.option([]const u8, "clang-cuda-headers", "Directory holding clang's __clang_cuda_*.h wrapper headers (for unified-cuda-syntax)");
+    const unified_cuda_syntax_step = b.step("unified-cuda-syntax", "Parse and type-check src/unified/cuda/kernels.cu with Zig's clang (no nvcc needed)");
+    const syntax_check = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "clang",
+        "-x",
+        "cuda",
+        b.fmt("--cuda-path={s}", .{cuda_prefix}),
+        "--cuda-gpu-arch=sm_90",
+        "-std=c++17",
+        "-O1",
+        "-fsyntax-only",
+        "-Wno-unknown-cuda-version",
+        "-isystem",
+        b.pathJoin(&.{ b.graph.zig_lib_directory.path orelse ".", "include" }),
+    });
+    if (clang_cuda_headers) |dir| {
+        syntax_check.addArg("-isystem");
+        syntax_check.addArg(dir);
+    }
+    syntax_check.addArg("-I");
+    syntax_check.addDirectoryArg(b.path("src/unified/cuda"));
+    syntax_check.addFileArg(b.path("src/unified/cuda/kernels.cu"));
+    syntax_check.addFileInput(b.path("src/unified/cuda/kernels.h"));
+    unified_cuda_syntax_step.dependOn(&syntax_check.step);
+    for (unified_cuda_programs) |program| {
+        const executable = b.addExecutable(.{
+            .name = program.name,
+            .root_source_file = b.path(program.path),
+            .target = target,
+            .optimize = optimize,
+        });
+        executable.linkLibC();
+        executable.linkLibCpp();
+        executable.root_module.addOptions("build_options", unified_cuda_options);
+        executable.addObjectFile(rsf_object);
+        executable.addIncludePath(b.path("src/unified/cuda"));
+        executable.each_lib_rpath = false;
+        executable.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "include" }) });
+        executable.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64" }) });
+        executable.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64", "stubs" }) });
+        executable.addRPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64" }) });
+        executable.linkSystemLibrary("cudart");
+        executable.linkSystemLibrary("m");
+        executable.linkSystemLibrary("pthread");
+        executable.linkSystemLibrary("dl");
+        const install = b.addInstallArtifact(executable, .{});
+        unified_cuda_step.dependOn(&install.step);
     }
 
     const bench_deps = b.createModule(.{

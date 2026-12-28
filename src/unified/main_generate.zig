@@ -1,6 +1,7 @@
 const std = @import("std");
 const cfg = @import("cfg.zig");
-const generate = @import("generate.zig");
+const build_options = @import("build_options");
+const generate = if (build_options.cuda) @import("generate_gpu.zig") else @import("generate.zig");
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};

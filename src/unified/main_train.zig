@@ -1,7 +1,9 @@
 const std = @import("std");
 const cfg = @import("cfg.zig");
-const train_mod = @import("train.zig");
+const build_options = @import("build_options");
+const train_mod = if (build_options.cuda) @import("train_gpu.zig") else @import("train.zig");
 const text_mod = @import("text.zig");
+const checkpoint = @import("checkpoint.zig");
 
 fn applyOption(rc: *cfg.RunConfig, key: []const u8, value: []const u8) !void {
     if (std.mem.eql(u8, key, "dim")) {
@@ -22,10 +24,24 @@ fn applyOption(rc: *cfg.RunConfig, key: []const u8, value: []const u8) !void {
         rc.model.dist_buckets = try std.fmt.parseInt(u32, value, 10);
     } else if (std.mem.eql(u8, key, "roles")) {
         rc.model.roles = try std.fmt.parseInt(u32, value, 10);
+    } else if (std.mem.eql(u8, key, "codebook_levels")) {
+        rc.model.codebook_levels = try std.fmt.parseInt(u32, value, 10);
+    } else if (std.mem.eql(u8, key, "codebook_clusters")) {
+        rc.model.codebook_clusters = try std.fmt.parseInt(u32, value, 10);
     } else if (std.mem.eql(u8, key, "batch")) {
         rc.train.batch = try std.fmt.parseInt(u32, value, 10);
     } else if (std.mem.eql(u8, key, "threads")) {
         rc.train.threads = try std.fmt.parseInt(u32, value, 10);
+    } else if (std.mem.eql(u8, key, "streams")) {
+        rc.train.streams = try std.fmt.parseInt(u32, value, 10);
+    } else if (std.mem.eql(u8, key, "tokens_per_step")) {
+        rc.train.tokens_per_step = try std.fmt.parseInt(u32, value, 10);
+    } else if (std.mem.eql(u8, key, "precision")) {
+        if (std.mem.eql(u8, value, "fp8")) {
+            rc.train.precision = .fp8;
+        } else {
+            rc.train.precision = .bf16;
+        }
     } else if (std.mem.eql(u8, key, "lr")) {
         rc.train.lr = try std.fmt.parseFloat(f32, value);
     } else if (std.mem.eql(u8, key, "lr_min")) {
@@ -83,7 +99,7 @@ pub fn main() !void {
     if (args.len < 3) {
         stdout.writeAll(
             \\usage: jaide-unified-train <data_dir> <save_dir> [key=value ...]
-            \\keys: dim layers banks knots latent slots window batch threads lr lr_min total_tokens warmup_tokens ckpt_tokens log_every eval_every seed probe_every relational_every clip weight_decay trust fisher_block fisher_damp fisher_decay spectral_every mid_weight vol_weight assistant_weight context_weight resume
+            \\keys: dim layers banks knots latent slots window dist_buckets roles codebook_levels codebook_clusters batch threads streams tokens_per_step precision lr lr_min total_tokens warmup_tokens ckpt_tokens log_every eval_every seed probe_every relational_every clip weight_decay trust fisher_block fisher_damp fisher_decay spectral_every mid_weight vol_weight assistant_weight context_weight resume
             \\
         ) catch {};
         return;
@@ -94,7 +110,19 @@ pub fn main() !void {
     defer alloc.free(vocab_path);
     var rc = cfg.RunConfig{ .data_index = data_index, .vocab_path = vocab_path, .save_dir = args[2] };
     rc.model.vocab = try text_mod.Vocab.peekSize(vocab_path);
+    // A resumed run takes its model/train configuration from the checkpoint; command line
+    // keys are applied on top (so e.g. total_tokens can be extended without repeating dim=...).
     var i: usize = 3;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "resume=1") or std.mem.eql(u8, args[i], "resume=true")) {
+            if (checkpoint.readRun(alloc, rc.save_dir)) |saved| {
+                rc.model = saved.mc;
+                rc.train = saved.tc;
+                rc.resume_run = true;
+            } else |_| {}
+        }
+    }
+    i = 3;
     while (i < args.len) : (i += 1) {
         const argument = args[i];
         const separator = std.mem.indexOfScalar(u8, argument, '=') orelse continue;

@@ -17,6 +17,29 @@ pub const Spectral = struct {
     target: f32,
 };
 
+pub const Flat = struct {
+    count: u32,
+    w: []f32,
+    g: []f32,
+    mom: []f32,
+    fish: []f32,
+    block: []u32,
+    len: []u32,
+    offset: []u32,
+    fish_offset: []u32,
+
+    pub fn deinit(self: *Flat, alloc: std.mem.Allocator) void {
+        alloc.free(self.w);
+        alloc.free(self.g);
+        alloc.free(self.mom);
+        alloc.free(self.fish);
+        alloc.free(self.block);
+        alloc.free(self.len);
+        alloc.free(self.offset);
+        alloc.free(self.fish_offset);
+    }
+};
+
 pub const Sfd = struct {
     alloc: std.mem.Allocator,
     params: []net_mod.ParamRef,
@@ -24,7 +47,6 @@ pub const Sfd = struct {
     spectral: []Spectral,
     scratch_u: []f32,
     scratch_v: []f32,
-    scratch_step: []f32,
     decay: f32,
     mom_decay: f32,
     damp: f32,
@@ -36,13 +58,12 @@ pub const Sfd = struct {
     pub fn init(alloc: std.mem.Allocator, params: []net_mod.ParamRef, c: cfg.TrainConfig, mc: cfg.ModelConfig) !Sfd {
         var states = try alloc.alloc(State, params.len);
         errdefer alloc.free(states);
-        var max_rows: usize = 0;
-        var max_cols: usize = 0;
         var max_len: usize = 0;
         for (params, 0..) |param, i| {
             var block = param.block;
             if (block == 0 or param.data.len % block != 0) block = 1;
             if (c.fisher_block > 1 and block == 2 and param.data.len % c.fisher_block == 0) block = c.fisher_block;
+            if (block > 64) block = 1;
             const blocks = @as(u32, @intCast(param.data.len / block));
             states[i] = .{
                 .mom = try alloc.alloc(f32, param.data.len),
@@ -54,8 +75,8 @@ pub const Sfd = struct {
             @memset(states[i].fish, 0);
             if (param.data.len > max_len) max_len = param.data.len;
         }
-        max_rows = max_len;
-        max_cols = max_len;
+        const max_rows = max_len;
+        const max_cols = max_len;
         var spectral: std.ArrayListUnmanaged(Spectral) = .{};
         errdefer spectral.deinit(alloc);
         const dims = [_]struct { name: []const u8, rows: u32, cols: u32, target: f32 }{
@@ -78,7 +99,6 @@ pub const Sfd = struct {
             .spectral = try spectral.toOwnedSlice(alloc),
             .scratch_u = try alloc.alloc(f32, max_rows),
             .scratch_v = try alloc.alloc(f32, max_cols),
-            .scratch_step = try alloc.alloc(f32, max_len),
             .decay = c.fisher_decay,
             .mom_decay = 0.9,
             .damp = c.fisher_damp,
@@ -98,7 +118,6 @@ pub const Sfd = struct {
         self.alloc.free(self.spectral);
         self.alloc.free(self.scratch_u);
         self.alloc.free(self.scratch_v);
-        self.alloc.free(self.scratch_step);
     }
 
     pub fn zeroState(self: *Sfd) void {
@@ -166,64 +185,134 @@ pub const Sfd = struct {
         }
     }
 
-    fn precondition(state: *State, damp: f32, bias: f32, gi: []const f32, out: []f32) void {
-        const block = state.block;
+    fn precondition(fish_block: []const f32, block: usize, damp: f32, bias: f32, gi: []const f32, out: []f32) void {
         const root = @sqrt(bias);
         var buf: [64]f32 = undefined;
         var fac: [64 * 64]f32 = undefined;
-        var index: usize = 0;
-        while (index < state.blocks) : (index += 1) {
-            const base = index * block;
-            const fish_block = state.fish[@as(usize, index) * block * block ..][0 .. block * block];
-            var i: usize = 0;
-            while (i < block) : (i += 1) buf[i] = gi[base + i] * root;
-            if (block <= 8 and factorize(fish_block, block, damp * bias, fac[0 .. block * block])) {
-                whiten(fac[0 .. block * block], block, buf[0..block], out[base..][0..block]);
-                continue;
+        var i: usize = 0;
+        while (i < block) : (i += 1) buf[i] = gi[i] * root;
+        if (block <= 8 and factorize(fish_block, block, damp * bias, fac[0 .. block * block])) {
+            whiten(fac[0 .. block * block], block, buf[0..block], out[0..block]);
+            return;
+        }
+        i = 0;
+        while (i < block) : (i += 1) {
+            const diag = fish_block[i * block + i] + damp * bias;
+            out[i] = buf[i] / @sqrt(@max(diag, 1e-12));
+        }
+    }
+
+    fn updateParam(self: *Sfd, w: []f32, g_in: []f32, mom: []f32, fish: []f32, block: u32, blocks: u32, bias: f32, lr: f32, weight_decay: f32) void {
+        const n = w.len;
+        const bsz: usize = block;
+        var dir: [64]f32 = undefined;
+        var update_sq: f32 = 0;
+        var param_sq: f32 = 0;
+        var b: usize = 0;
+        while (b < blocks) : (b += 1) {
+            const base = b * bsz;
+            const fish_block = fish[b * bsz * bsz ..][0 .. bsz * bsz];
+            var ii: usize = 0;
+            while (ii < bsz) : (ii += 1) g_in[base + ii] = g_in[base + ii] + weight_decay * w[base + ii];
+            ii = 0;
+            while (ii < bsz) : (ii += 1) {
+                var jj: usize = ii;
+                while (jj < bsz) : (jj += 1) {
+                    const update = g_in[base + ii] * g_in[base + jj];
+                    const value = self.decay * fish_block[ii * bsz + jj] + (1.0 - self.decay) * update;
+                    fish_block[ii * bsz + jj] = value;
+                    if (ii != jj) fish_block[jj * bsz + ii] = value;
+                }
             }
-            i = 0;
-            while (i < block) : (i += 1) {
-                const diag = fish_block[i * block + i] + damp * bias;
-                out[base + i] = buf[i] / @sqrt(@max(diag, 1e-12));
+            precondition(fish_block, bsz, self.damp, bias, g_in[base..][0..bsz], dir[0..bsz]);
+            ii = 0;
+            while (ii < bsz) : (ii += 1) {
+                const mv = self.mom_decay * mom[base + ii] + (1.0 - self.mom_decay) * dir[ii];
+                mom[base + ii] = mv;
+                update_sq += mv * mv;
+                param_sq += w[base + ii] * w[base + ii];
             }
         }
+        const update_norm = @sqrt(update_sq) * lr;
+        const limit = self.trust * (@sqrt(param_sq) + self.damp);
+        const scale_factor = if (update_norm > limit and update_norm > 0) limit / update_norm else 1.0;
+        const factor = lr * scale_factor;
+        var i: usize = 0;
+        while (i < n) : (i += 1) w[i] -= factor * mom[i];
     }
 
     pub fn step(self: *Sfd, lr: f32, weight_decay: f32) void {
         self.steps += 1;
         const bias = 1.0 - std.math.pow(f32, self.decay, @as(f32, @floatFromInt(self.steps)));
-        for (self.params, self.states) |param, *state| {
-            const g = param.grad;
-            const w = param.data;
-            for (g, 0..) |gi, i| g[i] = gi + weight_decay * w[i];
-            const block = state.block;
-            for (0..state.blocks) |index| {
-                const base = index * block;
-                const fish_block = state.fish[index * block * block ..][0 .. block * block];
-                var i: usize = 0;
-                while (i < block) : (i += 1) {
-                    var j: usize = i;
-                    while (j < block) : (j += 1) {
-                        const update = g[base + i] * g[base + j];
-                        fish_block[i * block + j] = self.decay * fish_block[i * block + j] + (1.0 - self.decay) * update;
-                        if (i != j) fish_block[j * block + i] = fish_block[i * block + j];
-                    }
-                }
-            }
-            precondition(state, self.damp, bias, g, self.scratch_step[0..param.data.len]);
-            var update_sq: f32 = 0;
-            var param_sq: f32 = 0;
-            for (state.mom, 0..) |*m, i| {
-                m.* = self.mom_decay * m.* + (1.0 - self.mom_decay) * self.scratch_step[i];
-                update_sq += m.* * m.*;
-            }
-            for (w) |v| param_sq += v * v;
-            const update_norm = @sqrt(update_sq) * lr;
-            const limit = self.trust * (@sqrt(param_sq) + self.damp);
-            const scale_factor = if (update_norm > limit and update_norm > 0) limit / update_norm else 1.0;
-            for (w, state.mom) |*wi, m| wi.* -= lr * scale_factor * m;
+        var p: usize = 0;
+        while (p < self.params.len) : (p += 1) {
+            const param = self.params[p];
+            const state = self.states[p];
+            self.updateParam(param.data, param.grad, state.mom, state.fish, state.block, state.blocks, bias, lr, weight_decay);
         }
         if (self.spectral_every > 0 and self.steps % self.spectral_every == 0) self.applySpectral();
+    }
+
+    pub fn buildFlat(self: *Sfd, alloc: std.mem.Allocator) !Flat {
+        var total: usize = 0;
+        for (self.params) |param| total += param.data.len;
+        var fish_total: usize = 0;
+        for (self.states) |state| fish_total += state.fish.len;
+        const w = try alloc.alloc(f32, total);
+        const g = try alloc.alloc(f32, total);
+        const mom = try alloc.alloc(f32, total);
+        const fish = try alloc.alloc(f32, fish_total);
+        const block = try alloc.alloc(u32, self.params.len);
+        const len = try alloc.alloc(u32, self.params.len);
+        const offset = try alloc.alloc(u32, self.params.len);
+        const fish_offset = try alloc.alloc(u32, self.params.len);
+        var pos: usize = 0;
+        var fpos: usize = 0;
+        for (self.params, self.states, 0..) |param, state, i| {
+            @memcpy(w[pos..][0..param.data.len], param.data);
+            @memcpy(g[pos..][0..param.data.len], param.grad);
+            @memcpy(mom[pos..][0..param.data.len], state.mom);
+            @memcpy(fish[fpos..][0..state.fish.len], state.fish);
+            block[i] = state.block;
+            len[i] = @intCast(param.data.len);
+            offset[i] = @intCast(pos);
+            fish_offset[i] = @intCast(fpos);
+            pos += param.data.len;
+            fpos += state.fish.len;
+        }
+        return .{ .count = @intCast(self.params.len), .w = w, .g = g, .mom = mom, .fish = fish, .block = block, .len = len, .offset = offset, .fish_offset = fish_offset };
+    }
+
+    pub fn stepBatched(self: *Sfd, lr: f32, weight_decay: f32, f: *const Flat) void {
+        self.steps += 1;
+        const bias = 1.0 - std.math.pow(f32, self.decay, @as(f32, @floatFromInt(self.steps)));
+        var p: u32 = 0;
+        while (p < f.count) : (p += 1) {
+            const off = f.offset[p];
+            const foff = f.fish_offset[p];
+            const block = f.block[p];
+            const n = f.len[p];
+            const wslice = f.w[off .. off + n];
+            const gslice = f.g[off .. off + n];
+            const momslice = f.mom[off .. off + n];
+            const fishslice = f.fish[foff .. foff + @as(usize, n / block) * block * block];
+            const blocks = n / block;
+            self.updateParam(wslice, gslice, momslice, fishslice, block, blocks, bias, lr, weight_decay);
+        }
+        if (self.spectral_every > 0 and self.steps % self.spectral_every == 0) self.applySpectral();
+    }
+
+    pub fn syncFromFlat(self: *Sfd, f: *const Flat) void {
+        var pos: usize = 0;
+        var fpos: usize = 0;
+        for (self.params, self.states) |param, state| {
+            @memcpy(param.data, f.w[pos..][0..param.data.len]);
+            @memcpy(param.grad, f.g[pos..][0..param.data.len]);
+            @memcpy(state.mom, f.mom[pos..][0..param.data.len]);
+            @memcpy(state.fish, f.fish[fpos..][0..state.fish.len]);
+            pos += param.data.len;
+            fpos += state.fish.len;
+        }
     }
 
     fn applySpectral(self: *Sfd) void {

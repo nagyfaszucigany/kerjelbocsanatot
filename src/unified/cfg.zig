@@ -13,6 +13,22 @@ pub const role_assistant: u8 = 2;
 pub const role_system: u8 = 3;
 pub const role_count_max: u32 = 8;
 
+pub const Precision = enum(u32) {
+    bf16 = 0,
+    fp8 = 1,
+
+    pub fn fromU32(v: u32) Precision {
+        return if (v == 1) Precision.fp8 else Precision.bf16;
+    }
+
+    pub fn toU32(self: Precision) u32 {
+        return switch (self) {
+            .bf16 => 0,
+            .fp8 => 1,
+        };
+    }
+};
+
 pub const ModelConfig = struct {
     vocab: u32 = 32768,
     dim: u32 = 8192,
@@ -32,6 +48,8 @@ pub const ModelConfig = struct {
     vol_weight: f32 = 0.01,
     assistant_weight: f32 = 1.0,
     context_weight: f32 = 0.35,
+    codebook_levels: u32 = 2,
+    codebook_clusters: u32 = 256,
 
     pub fn half(self: ModelConfig) u32 {
         return self.dim / 2;
@@ -65,7 +83,7 @@ pub const ModelConfig = struct {
     }
 
     pub fn save(self: ModelConfig, file: std.fs.File) !void {
-        var buf: [256]u8 = undefined;
+        var buf: [72]u8 = undefined;
         var n: usize = 0;
         for ([_]u32{ self.vocab, self.dim, self.layers, self.banks, self.knots, self.latent, self.slots, self.dist_buckets, self.roles, self.window }) |value| {
             io.putU32(buf[n..][0..4], value);
@@ -79,7 +97,7 @@ pub const ModelConfig = struct {
     }
 
     pub fn load(file: std.fs.File) !ModelConfig {
-        var buf: [256]u8 = undefined;
+        var buf: [72]u8 = undefined;
         try io.readExact(file, buf[0..72]);
         var self: ModelConfig = .{};
         var n: usize = 0;
@@ -143,9 +161,12 @@ pub const TrainConfig = struct {
     probe_every: u32 = 8,
     relational_every: u32 = 16,
     grad_accum: u32 = 1,
+    precision: Precision = .bf16,
+    tokens_per_step: u32 = 65536,
+    streams: u32 = 1,
 
     pub fn save(self: TrainConfig, file: std.fs.File) !void {
-        var buf: [128]u8 = undefined;
+        var buf: [96]u8 = undefined;
         var n: usize = 0;
         io.putU64(buf[n..][0..8], self.seed);
         n += 8;
@@ -165,7 +186,7 @@ pub const TrainConfig = struct {
     }
 
     pub fn load(file: std.fs.File) !TrainConfig {
-        var buf: [128]u8 = undefined;
+        var buf: [96]u8 = undefined;
         try io.readExact(file, buf[0..96]);
         var self: TrainConfig = .{};
         var n: usize = 0;

@@ -281,6 +281,27 @@ pub const Dataset = struct {
         return self.category_records[category].len;
     }
 
+    /// Like `sampleRecord`, but when the requested category is empty the first non-empty
+    /// category (cycling by `element`) is used instead, so evaluation never comes up empty.
+    pub fn sampleAny(self: *Dataset, preferred: u32, element: u32, window: u32, rng_state: *rng.Rng) Sample {
+        const count: u32 = @intCast(self.category_records.len);
+        if (count == 0) return .{ .shard = 0, .record = 0, .offset = 0, .length = 0, .category = 0 };
+        if (self.category_records[preferred % count].len > 0) return self.sampleRecord(preferred % count, element, window, rng_state);
+        var non_empty: u32 = 0;
+        for (self.category_records) |list| {
+            if (list.len > 0) non_empty += 1;
+        }
+        if (non_empty == 0) return .{ .shard = 0, .record = 0, .offset = 0, .length = 0, .category = 0 };
+        var pick = element % non_empty;
+        var category: u32 = 0;
+        while (category < count) : (category += 1) {
+            if (self.category_records[category].len == 0) continue;
+            if (pick == 0) break;
+            pick -= 1;
+        }
+        return self.sampleRecord(category, element / non_empty, window, rng_state);
+    }
+
     pub fn sampleRecord(self: *Dataset, category: u32, element: u32, window: u32, rng_state: *rng.Rng) Sample {
         const list = self.category_records[category];
         if (list.len == 0) return .{ .shard = 0, .record = 0, .offset = 0, .length = 0, .category = category };

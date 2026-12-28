@@ -2,6 +2,7 @@ const std = @import("std");
 const cfg = @import("cfg.zig");
 const math = @import("math.zig");
 const rng = @import("rng.zig");
+const codebook_mod = @import("codebook.zig");
 
 pub const ParamRef = struct {
     name: []const u8,
@@ -146,6 +147,9 @@ pub const Net = struct {
     erole_g: []f32,
     s_tab_g: []f32,
     t_tab_g: []f32,
+    hier: ?codebook_mod.Codebook,
+    codebook_prev: []f32,
+    outs: []ForwardOut,
 
     pub fn init(alloc: std.mem.Allocator, c: cfg.ModelConfig, seed: u64) !Net {
         const v: usize = c.vocab;
@@ -189,15 +193,20 @@ pub const Net = struct {
             .erole_g = try alloc.alloc(f32, @as(usize, c.roles) * d),
             .s_tab_g = try alloc.alloc(f32, table_len),
             .t_tab_g = try alloc.alloc(f32, table_len),
+            .hier = null,
+            .codebook_prev = try alloc.alloc(f32, v * m),
+            .outs = &.{},
         };
         try self.initialize(seed);
         return self;
     }
 
     pub fn deinit(self: *Net) void {
-        inline for (.{ "emb", "codebook", "codebook_bias", "wout", "wmem", "wmid0", "wmid1", "edist", "erole", "s_tab", "t_tab", "wlat", "perm", "perm_inv", "src_s", "src_t", "emb_g", "codebook_g", "codebook_bias_g", "wout_g", "wmem_g", "wmid0_g", "wmid1_g", "edist_g", "erole_g", "s_tab_g", "t_tab_g" }) |field| {
+        inline for (.{ "emb", "codebook", "codebook_bias", "wout", "wmem", "wmid0", "wmid1", "edist", "erole", "s_tab", "t_tab", "wlat", "perm", "perm_inv", "src_s", "src_t", "emb_g", "codebook_g", "codebook_bias_g", "wout_g", "wmem_g", "wmid0_g", "wmid1_g", "edist_g", "erole_g", "s_tab_g", "t_tab_g", "codebook_prev" }) |field| {
             self.alloc.free(@field(self, field));
         }
+        if (self.hier) |*h| h.deinit();
+        if (self.outs.len > 0) self.alloc.free(self.outs);
     }
 
     fn initialize(self: *Net, seed: u64) !void {
@@ -217,9 +226,12 @@ pub const Net = struct {
         math.fillNormal(self.erole, 0.02, &generator);
         math.fillZeroBias(self.s_tab);
         math.fillZeroBias(self.t_tab);
-        const lat_scale = 1.0 / @sqrt(d);
-        for (self.wlat) |*w| w.* = generator.normal() * lat_scale;
         self.rebuildIndex(seed);
+        @memcpy(self.codebook_prev, self.codebook);
+        if (c.codebook_clusters > 0 and c.codebook_levels >= 2) {
+            self.hier = try codebook_mod.Codebook.init(self.alloc, c, c.codebook_clusters, seed ^ 0xC0DEB00F, self.codebook, self.codebook_bias);
+            self.rebuildHierarchy();
+        }
     }
 
     pub fn rebuildIndex(self: *Net, seed: u64) void {
@@ -238,7 +250,40 @@ pub const Net = struct {
             rng.shuffle(u32, self.src_s[hbase..][0..hh], rng.mix(seed, layer *% 4 +% 3));
             rng.shuffle(u32, self.src_t[hbase..][0..hh], rng.mix(seed, layer *% 8 +% 7));
         }
+        var generator = rng.Rng.init(rng.mix(seed, 0x1A7));
+        const lat_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(d)));
+        for (self.wlat) |*w| w.* = generator.normal() * lat_scale;
         self.seed = seed;
+    }
+
+    pub fn rebuildHierarchy(self: *Net) void {
+        if (self.hier) |*h| h.rebuild(self.c.codebook_clusters);
+    }
+
+    pub fn afterLoad(self: *Net) void {
+        @memcpy(self.codebook_prev, self.codebook);
+        if (self.c.codebook_levels >= 2 and self.c.codebook_clusters > 0) {
+            if (self.hier == null) {
+                self.hier = codebook_mod.Codebook.init(self.alloc, self.c, self.c.codebook_clusters, self.seed ^ 0xC0DEB00F, self.codebook, self.codebook_bias) catch null;
+            }
+            self.rebuildHierarchy();
+        }
+    }
+
+    pub fn maybeRebuildHierarchy(self: *Net) bool {
+        if (self.hier == null) return false;
+        var max_delta: f32 = 0;
+        for (self.codebook, self.codebook_prev) |a, b| {
+            const dd = @abs(a - b);
+            if (dd > max_delta) max_delta = dd;
+        }
+        if (max_delta > 1e-3) {
+            self.rebuildHierarchy();
+            @memcpy(self.codebook_prev, self.codebook);
+            return true;
+        }
+        self.hier.?.refreshBias();
+        return false;
     }
 
     pub fn registry(self: *Net, alloc: std.mem.Allocator) ![]ParamRef {
@@ -459,9 +504,13 @@ pub const Net = struct {
         }
     }
 
-    fn computeLogits(self: *Net, ws: *Work) void {
+    fn computeLogits(self: *Net, ws: *Work, target: ?u32) void {
         const v: usize = self.c.vocab;
         const m: usize = self.c.latent;
+        if (self.c.codebook_levels >= 2 and self.hier != null) {
+            _ = self.hier.?.scoreOne(ws.z[0..m], ws.logits[0..v], target);
+            return;
+        }
         const z = ws.z[0..m];
         for (0..v) |i| {
             const row = self.codebook[i * m ..][0..m];
@@ -472,6 +521,10 @@ pub const Net = struct {
     }
 
     pub fn forward(self: *Net, ws: *Work, in: Input, target: u32, weight: f32) ForwardOut {
+        return self.forwardOne(ws, in, target, weight);
+    }
+
+    pub fn forwardOne(self: *Net, ws: *Work, in: Input, target: u32, weight: f32) ForwardOut {
         const c = self.c;
         const d: usize = c.dim;
         const m: usize = c.latent;
@@ -489,7 +542,7 @@ pub const Net = struct {
         const final = if ((c.layers - 1) % 2 == 0) ws.xb else ws.xa;
         @memcpy(ws.y[0..d], final[0..d]);
         self.projectZ(ws.z[0..m], ws.y[0..d]);
-        self.computeLogits(ws);
+        self.computeLogits(ws, if (weight > 0) target else null);
         @memcpy(ws.probs[0..c.vocab], ws.logits[0..c.vocab]);
         const nll = math.softmaxCE(ws.probs[0..c.vocab], target);
         self.frontierDot(ws.x0[0..d], self.wmid0, ws.front0[0..m]);
@@ -509,6 +562,23 @@ pub const Net = struct {
         };
     }
 
+    pub fn forwardBatch(self: *Net, ws: []Work, inputs: []const Input, meta: []PositionMeta, logits_out: []f32) []ForwardOut {
+        const T = inputs.len;
+        const v: usize = self.c.vocab;
+        if (self.outs.len < T) {
+            if (self.outs.len > 0) self.alloc.free(self.outs);
+            self.outs = self.alloc.alloc(ForwardOut, T) catch @panic("oom");
+        }
+        const out = self.outs[0..T];
+        var t: usize = 0;
+        while (t < T) : (t += 1) {
+            out[t] = self.forwardOne(&ws[t], inputs[t], meta[t].target, meta[t].weight);
+            meta[t].logdet = out[t].logdet_sum;
+            @memcpy(logits_out[t * v ..][0..v], ws[t].logits[0..v]);
+        }
+        return out;
+    }
+
     pub fn latentOf(self: *Net, ws: *Work) []const f32 {
         self.projectLatent(ws.latent[0..self.c.latent], ws.y[0..self.c.dim]);
         return ws.latent[0..self.c.latent];
@@ -523,6 +593,10 @@ pub const Net = struct {
     }
 
     pub fn backward(self: *Net, ws: *Work, meta: PositionMeta, in: Input, stored_y: []const f32) f32 {
+        return self.backwardOne(ws, meta, in, stored_y);
+    }
+
+    pub fn backwardOne(self: *Net, ws: *Work, meta: PositionMeta, in: Input, stored_y: []const f32) f32 {
         const c = self.c;
         const d: usize = c.dim;
         const m: usize = c.latent;
@@ -531,7 +605,7 @@ pub const Net = struct {
         self.assembleInput(ws, in);
         @memcpy(ws.y[0..d], stored_y[0..d]);
         self.projectZ(ws.z[0..m], ws.y[0..d]);
-        self.computeLogits(ws);
+        self.computeLogits(ws, meta.target);
         @memcpy(ws.probs[0..v], ws.logits[0..v]);
         const weight = meta.weight;
         const nll = math.softmaxCE(ws.probs[0..v], meta.target);
@@ -612,5 +686,15 @@ pub const Net = struct {
             for (grow, ws.h[0..d]) |*gr, g| gr.* += g * mv;
         }
         return nll * weight + c.mid_weight * (mid_total / @as(f32, @floatFromInt(m))) + c.vol_weight * norm * norm;
+    }
+
+    pub fn backwardBatch(self: *Net, ws: []Work, meta: []const PositionMeta, inputs: []const Input, stored_y: []const f32, losses: []f32) []f32 {
+        const T = inputs.len;
+        const d: usize = self.c.dim;
+        var t: usize = 0;
+        while (t < T) : (t += 1) {
+            losses[t] = self.backwardOne(&ws[t], meta[t], inputs[t], stored_y[t * d ..][0..d]);
+        }
+        return losses;
     }
 };

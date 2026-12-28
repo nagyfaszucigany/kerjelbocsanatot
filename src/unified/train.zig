@@ -27,6 +27,16 @@ pub const Batch = struct {
     c: cfg.ModelConfig,
     y: []f32,
     mvec: []f32,
+    logits: []f32,
+    tokens: []u32,
+    roles: []u8,
+    banks: []u32,
+    dists: []u32,
+    targets: []u32,
+    weights: []f32,
+    nll: []f32,
+    mid: []f32,
+    vol: []f32,
     meta: []net_mod.PositionMeta,
     count: usize,
     capacity: usize,
@@ -38,6 +48,16 @@ pub const Batch = struct {
             .c = c,
             .y = try alloc.alloc(f32, capacity * c.dim),
             .mvec = try alloc.alloc(f32, capacity * c.latent),
+            .logits = try alloc.alloc(f32, capacity * c.vocab),
+            .tokens = try alloc.alloc(u32, capacity),
+            .roles = try alloc.alloc(u8, capacity),
+            .banks = try alloc.alloc(u32, capacity),
+            .dists = try alloc.alloc(u32, capacity),
+            .targets = try alloc.alloc(u32, capacity),
+            .weights = try alloc.alloc(f32, capacity),
+            .nll = try alloc.alloc(f32, capacity),
+            .mid = try alloc.alloc(f32, capacity),
+            .vol = try alloc.alloc(f32, capacity),
             .meta = try alloc.alloc(net_mod.PositionMeta, capacity),
             .count = 0,
             .capacity = capacity,
@@ -47,6 +67,16 @@ pub const Batch = struct {
     pub fn deinit(self: *Batch) void {
         self.alloc.free(self.y);
         self.alloc.free(self.mvec);
+        self.alloc.free(self.logits);
+        self.alloc.free(self.tokens);
+        self.alloc.free(self.roles);
+        self.alloc.free(self.banks);
+        self.alloc.free(self.dists);
+        self.alloc.free(self.targets);
+        self.alloc.free(self.weights);
+        self.alloc.free(self.nll);
+        self.alloc.free(self.mid);
+        self.alloc.free(self.vol);
         self.alloc.free(self.meta);
     }
 
@@ -72,6 +102,13 @@ pub const Trainer = struct {
     batch: Batch,
     cursor: checkpoint.Cursor,
     generator: rng.Rng,
+    inputs: []net_mod.Input,
+    losses: []f32,
+    stok: []u32,
+    srole: []u8,
+    starget: []u32,
+    sweight: []f32,
+    latents: []f32,
     loss_ema: f32 = 0,
     mid_ema: f32 = 0,
     vol_ema: f32 = 0,
@@ -116,7 +153,8 @@ pub const Trainer = struct {
         if (rc.resume_run) {
             if (checkpoint.load(alloc, rc.save_dir, &self.net, &self.sfd) catch null) |info| {
                 self.cursor = info.cursor;
-                rc.train = info.tc;
+                self.last_checkpoint = info.cursor.tokens;
+                self.emit("resumed tokens {d} steps {d} samples {d}\n", .{ info.cursor.tokens, info.cursor.steps, info.cursor.samples });
                 self.sampler.deinit();
                 self.sampler = try data.Sampler.init(alloc, &self.dataset, info.tc.seed ^ info.cursor.samples);
                 const memory_path = try std.fs.path.join(alloc, &.{ rc.save_dir, checkpoint.memory_file });
@@ -136,10 +174,17 @@ pub const Trainer = struct {
         self.chaos = try reasoning.Chaos.create(alloc, 2);
         self.batch = try Batch.init(alloc, c, rc.train.batch);
         self.streams = try alloc.alloc(session.Stream, rc.train.batch);
-        self.works = try alloc.alloc(net_mod.Work, rc.train.batch);
+        self.works = try alloc.alloc(net_mod.Work, c.window);
+        self.inputs = try alloc.alloc(net_mod.Input, c.window);
+        self.losses = try alloc.alloc(f32, c.window);
+        self.stok = try alloc.alloc(u32, c.window);
+        self.srole = try alloc.alloc(u8, c.window);
+        self.starget = try alloc.alloc(u32, c.window);
+        self.sweight = try alloc.alloc(f32, c.window);
+        self.latents = try alloc.alloc(f32, @as(usize, c.window) * c.latent);
+        for (self.works) |*work| work.* = try net_mod.Work.init(alloc, c);
         var slot: u32 = 0;
         while (slot < rc.train.batch) : (slot += 1) {
-            self.works[slot] = try net_mod.Work.init(alloc, c);
             self.streams[slot] = try session.Stream.init(alloc, c, &self.vocab, self.memory, self.store, self.orchestrator, slot);
             self.streams[slot].relational_every = rc.train.relational_every;
         }
@@ -153,7 +198,13 @@ pub const Trainer = struct {
     }
 
     pub fn deinit(self: *Trainer) void {
-        self.chaos.destroy();
+        self.alloc.free(self.stok);
+        self.alloc.free(self.srole);
+        self.alloc.free(self.starget);
+        self.alloc.free(self.sweight);
+        self.alloc.free(self.latents);
+        self.alloc.free(self.losses);
+        self.alloc.free(self.inputs);
         for (self.streams) |*stream| stream.deinit();
         for (self.works) |*work| work.deinit();
         self.alloc.free(self.streams);
@@ -194,6 +245,10 @@ pub const Trainer = struct {
         self.weight_acc = 0;
         const c = self.rc.model;
         const tc = self.rc.train;
+        const d: usize = c.dim;
+        const m: usize = c.latent;
+        const v: usize = c.vocab;
+        var base: usize = 0;
         var slot: u32 = 0;
         while (slot < tc.batch) : (slot += 1) {
             const sample = self.sampler.next(slot, c.window, 0.5);
@@ -204,36 +259,57 @@ pub const Trainer = struct {
             if (stream.doc_id != doc or stream.position != sample.offset) stream.reset();
             stream.doc_id = doc;
             stream.doc_offset = sample.offset;
+            var count: usize = 0;
             var p: usize = 0;
-            while (p + 1 < view.tokens.len and self.batch.count < self.batch.capacity) : (p += 1) {
+            while (p + 1 < view.tokens.len and count < c.window and base + count < self.batch.capacity) : (p += 1) {
                 const token = view.tokens[p];
                 const target = view.tokens[p + 1];
                 const role = if (p < view.roles.len) view.roles[p] else cfg.role_text;
-                const weight = self.weightFor(role, target);
-                const last = p + 2 >= view.tokens.len;
-                const probe = tc.probe_every > 0 and last and weight > 0;
-                const result = stream.feed(&self.net, &self.works[slot], token, role, target, weight, probe);
-                const index = self.batch.count;
-                @memcpy(self.batch.y[index * c.dim ..][0..c.dim], self.works[slot].y[0..c.dim]);
-                @memcpy(self.batch.mvec[index * c.latent ..][0..c.latent], stream.mvec[0..c.latent]);
-                self.batch.meta[index] = .{
-                    .token = token,
-                    .role = role,
-                    .bank = result.bank % c.banks,
-                    .dist = result.dist,
-                    .target = target,
-                    .weight = weight,
-                    .logdet = result.out.logdet_sum,
-                    .spare = result.probe_delta,
-                };
-                self.batch.count += 1;
-                self.nll_acc += result.out.nll;
-                self.mid_acc += result.out.mid;
-                self.vol_acc += result.out.vol;
-                self.weight_acc += weight;
-                stream.commit(&self.net, &self.works[slot], token, role);
+                self.stok[count] = token;
+                self.srole[count] = role;
+                self.starget[count] = target;
+                self.sweight[count] = self.weightFor(role, target);
+                count += 1;
             }
+            if (count == 0) continue;
+            const b = base;
+            stream.feedBatch(self.stok[0..count], self.srole[0..count], self.starget[0..count], self.sweight[0..count], self.batch.mvec[b * m ..], self.batch.meta[b..]);
+            var i: usize = 0;
+            while (i < count) : (i += 1) {
+                const meta = self.batch.meta[b + i];
+                self.inputs[i] = net_mod.Input{
+                    .token = meta.token,
+                    .role = @truncate(meta.role),
+                    .bank = meta.bank,
+                    .dist_bucket = meta.dist,
+                    .mem = self.batch.mvec[(b + i) * m ..][0..m],
+                };
+            }
+            const outs = self.net.forwardBatch(self.works[0..count], self.inputs[0..count], self.batch.meta[b .. b + count], self.batch.logits[b * v ..]);
+            i = 0;
+            while (i < count) : (i += 1) {
+                const ws = &self.works[i];
+                @memcpy(self.batch.y[(b + i) * d ..][0..d], ws.y[0..d]);
+                @memcpy(self.latents[i * m ..][0..m], self.net.latentOf(ws));
+                self.batch.tokens[b + i] = self.stok[i];
+                self.batch.roles[b + i] = self.srole[i];
+                self.batch.targets[b + i] = self.starget[i];
+                self.batch.weights[b + i] = self.sweight[i];
+                self.batch.banks[b + i] = self.batch.meta[b + i].bank;
+                self.batch.dists[b + i] = self.batch.meta[b + i].dist;
+                self.batch.nll[b + i] = outs[i].nll;
+                self.batch.mid[b + i] = outs[i].mid;
+                self.batch.vol[b + i] = outs[i].vol;
+                self.losses[i] = if (self.sweight[i] > 0) outs[i].nll / self.sweight[i] else outs[i].nll;
+                self.nll_acc += outs[i].nll;
+                self.mid_acc += outs[i].mid;
+                self.vol_acc += outs[i].vol;
+                self.weight_acc += self.sweight[i];
+            }
+            stream.commitBatch(self.latents[0 .. count * m], self.stok[0..count], self.srole[0..count], self.losses[0..count]);
+            base += count;
         }
+        self.batch.count = base;
     }
 
     pub fn step(self: *Trainer) !Stats {
@@ -242,21 +318,28 @@ pub const Trainer = struct {
         const started = std.time.milliTimestamp();
         try self.fillBatch();
         self.net.zeroGrads();
-        for (0..self.batch.count) |i| {
-            const meta = self.batch.meta[i];
-            const work = &self.works[i % self.works.len];
-            const input = net_mod.Input{
-                .token = meta.token,
-                .role = @truncate(meta.role),
-                .bank = meta.bank,
-                .dist_bucket = meta.dist,
-                .mem = self.batch.mvec[i * c.latent ..][0..c.latent],
-            };
-            _ = self.net.backward(work, meta, input, self.batch.y[i * c.dim ..][0..c.dim]);
+        const d: usize = c.dim;
+        const m: usize = c.latent;
+        var base: usize = 0;
+        while (base < self.batch.count) : (base += self.works.len) {
+            const chunk = @min(self.works.len, self.batch.count - base);
+            var i: usize = 0;
+            while (i < chunk) : (i += 1) {
+                const meta = self.batch.meta[base + i];
+                self.inputs[i] = net_mod.Input{
+                    .token = self.batch.tokens[base + i],
+                    .role = @truncate(meta.role),
+                    .bank = meta.bank,
+                    .dist_bucket = meta.dist,
+                    .mem = self.batch.mvec[(base + i) * m ..][0..m],
+                };
+            }
+            _ = self.net.backwardBatch(self.works[0..chunk], self.batch.meta[base .. base + chunk], self.inputs[0..chunk], self.batch.y[base * d ..], self.losses[0..chunk]);
         }
         const grad_norm = self.sfd.clipGrads();
         const lr = optim.lrAt(self.cursor.tokens, tc.lr, tc.lr_min, tc.warmup_tokens, tc.total_tokens);
         self.sfd.step(lr, tc.weight_decay);
+        _ = self.net.maybeRebuildHierarchy();
         self.cursor.tokens += self.batch.count;
         self.cursor.steps += 1;
         self.cursor.samples += tc.batch;
@@ -296,7 +379,7 @@ pub const Trainer = struct {
         var hits: u64 = 0;
         var w: u32 = 0;
         while (w < windows) : (w += 1) {
-            const sample = self.dataset.sampleRecord(0, w, c.window, &self.generator);
+            const sample = self.dataset.sampleAny(0, w, c.window, &self.generator);
             const view = self.dataset.view(sample) catch continue;
             if (view.tokens.len < 2) continue;
             stream.reset();

@@ -1,5 +1,6 @@
 const std = @import("std");
-const evaluate = @import("evaluate.zig");
+const build_options = @import("build_options");
+const evaluate = if (build_options.cuda) @import("evaluate_gpu.zig") else @import("evaluate.zig");
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};

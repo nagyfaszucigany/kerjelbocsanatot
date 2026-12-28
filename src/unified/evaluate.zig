@@ -56,7 +56,7 @@ pub fn run(alloc: std.mem.Allocator, dir: []const u8, data_index: []const u8, wi
     const stdout = std.io.getStdOut();
     var w: u32 = 0;
     while (w < windows) : (w += 1) {
-        const sample = dataset.sampleRecord(0, w, c.window, &generator);
+        const sample = dataset.sampleAny(0, w, c.window, &generator);
         const view = dataset.view(sample) catch continue;
         if (view.tokens.len < 2) continue;
         stream.reset();

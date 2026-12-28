@@ -167,7 +167,7 @@ def prepare(dataset: str):
     print(f"data_ready positions={POSITIONS} seconds={time.monotonic() - start:.2f}", flush=True)
 
 
-@APP.function(image=IMAGE, gpu="B200:1", cpu=12, memory=65536, volumes={"/data": VOLUME}, timeout=1800)
+@APP.function(image=IMAGE, gpu="B200:1", cpu=12, memory=65536, volumes={"/data": VOLUME}, timeout=900)
 def train(dataset: str, save_dir: str, options: str, resume: bool):
     VOLUME.reload()
     start = time.monotonic()

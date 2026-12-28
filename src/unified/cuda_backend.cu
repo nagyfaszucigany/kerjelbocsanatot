@@ -61,9 +61,10 @@ __device__ float sum_warp(float x) {
     return x;
 }
 
+template<unsigned Block = Threads>
 __device__ float sum_block(float x) {
-    using Reduce = cub::BlockReduce<float, Threads>;
-    __shared__ Reduce::TempStorage temp;
+    using Reduce = cub::BlockReduce<float, Block>;
+    __shared__ typename Reduce::TempStorage temp;
     __shared__ float result;
     x = Reduce(temp).Sum(x);
     if (threadIdx.x == 0) result = x;
@@ -83,10 +84,9 @@ struct Knot {
     bool active;
 };
 
-__device__ Knot knot(const float *tab, unsigned count, float x, float lo, float hi) {
+__device__ Knot knot(const float *tab, unsigned count, float x, float lo, float hi, float scale) {
     if (x <= lo || count == 1) return {clamp(tab[0], lo, hi), 0, 0, 0, false};
     if (x >= hi) return {clamp(tab[count - 1], lo, hi), 0, 0, count - 1, false};
-    float scale = (count - 1) / (hi - lo);
     float pos = (x - lo) * scale;
     unsigned i = min(unsigned(pos), count - 2);
     float delta = tab[i + 1] - tab[i];
@@ -127,6 +127,56 @@ __device__ void hadamard(float *x, unsigned dim) {
     __syncthreads();
 }
 
+template<bool Wide>
+__device__ unsigned row_index(unsigned i) {
+    if constexpr (Wide) return i ^ ((i >> 5) & 31);
+    return i;
+}
+
+__device__ float hadamard_warp(float value) {
+    unsigned lane = threadIdx.x & 31;
+    #pragma unroll
+    for (unsigned stride = 1; stride < 32; stride <<= 1) {
+        float other = __shfl_xor_sync(0xffffffff, value, stride);
+        value = lane & stride ? other - value : value + other;
+    }
+    return value;
+}
+
+__device__ void hadamard_wide(float *x) {
+    const unsigned thread = threadIdx.x;
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) {
+        unsigned i = row_index<true>(thread + 1024 * k);
+        x[i] = hadamard_warp(x[i]);
+    }
+    __syncthreads();
+    unsigned base = (thread >> 5) | ((thread & 31) << 5);
+    float v[8];
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k) v[k] = hadamard_warp(x[row_index<true>(base + 1024 * k)]);
+    #pragma unroll
+    for (unsigned step = 1; step < 8; step <<= 1) {
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned j = 2 * i - (i & (step - 1));
+            float a = v[j], b = v[j + step];
+            v[j] = a + b;
+            v[j + step] = a - b;
+        }
+    }
+    #pragma unroll
+    for (unsigned k = 0; k < 8; ++k)
+        x[row_index<true>(base + 1024 * k)] = v[k] * 0.011048543456039806f;
+    __syncthreads();
+}
+
+template<bool Wide>
+__device__ void transform(float *x, unsigned dim) {
+    if constexpr (Wide) hadamard_wide(x);
+    else hadamard(x, dim);
+}
+
 __global__ void assemble(Config c, const Input *input, const Bf *emb, const Bf *dist, const Bf *role, float *x, float *rms) {
     unsigned row = blockIdx.x;
     size_t base = size_t(row) * c.dim;
@@ -144,95 +194,98 @@ __global__ void assemble(Config c, const Input *input, const Bf *emb, const Bf *
     for (unsigned i = threadIdx.x; i < c.dim; i += Threads) x[base + i] *= inv;
 }
 
-__global__ void forward_layers(Config c, const Input *input, const float *x0, float *y, float *det,
+template<bool Wide>
+__global__ __launch_bounds__(Wide ? 1024 : Threads) void forward_layers(Config c, const Input *input, const float *x0, float *y, float *det,
                                const unsigned *perm, const unsigned *ss, const unsigned *st,
                                const float *scale, const float *shift) {
+    constexpr unsigned Block = Wide ? 1024 : Threads;
     extern __shared__ float shared[];
     float *x = shared, *uv = x + c.dim;
     unsigned row = blockIdx.x, h = c.dim / 2;
     unsigned bank = input[row].bank % c.banks;
+    float scale_step = (c.knots - 1) / (c.s_hi - c.s_lo);
+    float shift_step = (c.knots - 1) / (c.t_hi - c.t_lo);
     size_t base = size_t(row) * c.dim;
     float acc = 0;
-    for (unsigned i = threadIdx.x; i < c.dim; i += Threads) x[i] = x0[base + i];
+    for (unsigned i = threadIdx.x; i < c.dim; i += Block) x[row_index<Wide>(i)] = x0[base + i];
     __syncthreads();
     for (unsigned l = 0; l < c.layers; ++l) {
         size_t p = size_t(l) * h, b = (size_t(l) * c.banks + bank) * h * c.knots;
-        for (unsigned i = threadIdx.x; i < h; i += Threads) {
-            float q = knot(scale + b + size_t(i) * c.knots, c.knots, x[h + ss[p + i]], c.s_lo, c.s_hi).value;
-            uv[i] = x[i] * expf(q);
+        for (unsigned i = threadIdx.x; i < h; i += Block) {
+            float q = knot(scale + b + size_t(i) * c.knots, c.knots, x[row_index<Wide>(h + ss[p + i])], c.s_lo, c.s_hi, scale_step).value;
+            uv[i] = x[row_index<Wide>(i)] * __expf(q);
             acc += q;
         }
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < h; i += Threads) {
-            float t = knot(shift + b + size_t(i) * c.knots, c.knots, uv[st[p + i]], c.t_lo, c.t_hi).value;
-            uv[h + i] = x[h + i] + t;
+        for (unsigned i = threadIdx.x; i < h; i += Block) {
+            float t = knot(shift + b + size_t(i) * c.knots, c.knots, uv[st[p + i]], c.t_lo, c.t_hi, shift_step).value;
+            uv[h + i] = x[row_index<Wide>(h + i)] + t;
         }
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < c.dim; i += Threads) x[i] = uv[perm[2 * p + i]];
+        for (unsigned i = threadIdx.x; i < c.dim; i += Block) x[row_index<Wide>(i)] = uv[perm[2 * p + i]];
         __syncthreads();
-        hadamard(x, c.dim);
+        transform<Wide>(x, c.dim);
     }
-    for (unsigned i = threadIdx.x; i < c.dim; i += Threads) y[base + i] = x[i];
-    float value = sum_block(acc);
+    for (unsigned i = threadIdx.x; i < c.dim; i += Block) y[base + i] = x[row_index<Wide>(i)];
+    float value = sum_block<Block>(acc);
     if (threadIdx.x == 0) det[row] = value;
 }
 
-__global__ void reverse_layers(Config c, const Input *input, const float *y, float *dy, const float *det,
+template<bool Wide>
+__global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c, const Input *input, const float *y, float *dy, const float *det,
                                const unsigned *inv, const unsigned *ss, const unsigned *st,
                                const float *scale, const float *shift, float *ds, float *dt) {
+    constexpr unsigned Block = Wide ? 1024 : Threads;
     extern __shared__ float shared[];
     float *x = shared, *g = x + c.dim, *uv = g + c.dim;
     unsigned row = blockIdx.x, h = c.dim / 2;
     unsigned bank = input[row].bank % c.banks;
+    float scale_step = (c.knots - 1) / (c.s_hi - c.s_lo);
+    float shift_step = (c.knots - 1) / (c.t_hi - c.t_lo);
     size_t base = size_t(row) * c.dim;
     float span = float(c.layers) * h;
     float vol_grad = 2 * c.vol * det[row] / (span * span);
-    for (unsigned i = threadIdx.x; i < c.dim; i += Threads) {
-        x[i] = y[base + i];
-        g[i] = dy[base + i];
+    for (unsigned i = threadIdx.x; i < c.dim; i += Block) {
+        x[row_index<Wide>(i)] = y[base + i];
+        g[row_index<Wide>(i)] = dy[base + i];
     }
     __syncthreads();
     for (unsigned l = c.layers; l-- > 0;) {
         size_t p = size_t(l) * h, b = (size_t(l) * c.banks + bank) * h * c.knots;
-        hadamard(x, c.dim);
-        hadamard(g, c.dim);
+        transform<Wide>(x, c.dim);
+        transform<Wide>(g, c.dim);
         const unsigned *pi = inv + 2 * p;
-        for (unsigned i = threadIdx.x; i < c.dim; i += Threads) uv[i] = x[pi[i]];
+        for (unsigned i = threadIdx.x; i < c.dim; i += Block) uv[i] = x[row_index<Wide>(pi[i])];
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < h; i += Threads) {
-            size_t k = b + size_t(i) * c.knots;
-            Knot t = knot(shift + k, c.knots, uv[st[p + i]], c.t_lo, c.t_hi);
-            x[h + i] = uv[h + i] - t.value;
-        }
-        __syncthreads();
-        for (unsigned i = threadIdx.x; i < h; i += Threads) {
+        for (unsigned i = threadIdx.x; i < h; i += Block) {
             unsigned j = st[p + i];
             size_t k = b + size_t(i) * c.knots;
-            Knot t = knot(shift + k, c.knots, uv[j], c.t_lo, c.t_hi);
-            float gv = g[pi[h + i]];
-            uv[h + j] = g[pi[j]] + (t.active ? gv * t.slope : 0);
+            Knot t = knot(shift + k, c.knots, uv[j], c.t_lo, c.t_hi, shift_step);
+            float gv = g[row_index<Wide>(pi[h + i])];
+            x[row_index<Wide>(h + i)] = uv[h + i] - t.value;
+            x[row_index<Wide>(j)] = g[row_index<Wide>(pi[j])] + (t.active ? gv * t.slope : 0);
             if (t.active) knot_grad(dt + k, t, gv);
         }
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < h; i += Threads) {
+        for (unsigned i = threadIdx.x; i < h; i += Block) {
             unsigned j = ss[p + i];
             size_t k = b + size_t(i) * c.knots;
-            Knot s = knot(scale + k, c.knots, x[h + j], c.s_lo, c.s_hi);
-            float e = expf(s.value), u = uv[i], gu = uv[h + i];
+            Knot s = knot(scale + k, c.knots, x[row_index<Wide>(h + j)], c.s_lo, c.s_hi, scale_step);
+            float e = __expf(s.value), u = uv[i], gu = x[row_index<Wide>(i)];
             float q = gu * u + vol_grad;
-            x[i] = u / e;
+            x[row_index<Wide>(i)] = __fdividef(u, e);
             uv[h + i] = gu * e;
-            uv[i] = g[pi[h + j]] + (s.active ? q * s.slope : 0);
+            uv[i] = g[row_index<Wide>(pi[h + j])] + (s.active ? q * s.slope : 0);
             if (s.active) knot_grad(ds + k, s, q);
         }
         __syncthreads();
-        for (unsigned i = threadIdx.x; i < h; i += Threads) {
-            g[i] = uv[h + i];
-            g[h + ss[p + i]] = uv[i];
+        for (unsigned i = threadIdx.x; i < h; i += Block) {
+            g[row_index<Wide>(i)] = uv[h + i];
+            g[row_index<Wide>(h + ss[p + i])] = uv[i];
         }
         __syncthreads();
     }
-    for (unsigned i = threadIdx.x; i < c.dim; i += Threads) dy[base + i] = g[i];
+    for (unsigned i = threadIdx.x; i < c.dim; i += Block) dy[base + i] = g[row_index<Wide>(i)];
 }
 
 __global__ void input_grad(Config c, const Input *input, const float *x, const float *rms,
@@ -909,8 +962,13 @@ struct Backend {
         CU(host(host_memory, size_t(c.capacity) * c.latent));
         CU(host(host_latent, size_t(c.capacity) * c.latent));
         CU(host(host_norm, 1));
-        CU(cudaFuncSetAttribute(forward_layers, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * c.dim * sizeof(float)));
-        CU(cudaFuncSetAttribute(reverse_layers, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * c.dim * sizeof(float)));
+        if (c.dim == 8192) {
+            CU(cudaFuncSetAttribute(forward_layers<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * c.dim * sizeof(float)));
+            CU(cudaFuncSetAttribute(reverse_layers<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * c.dim * sizeof(float)));
+        } else {
+            CU(cudaFuncSetAttribute(forward_layers<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * c.dim * sizeof(float)));
+            CU(cudaFuncSetAttribute(reverse_layers<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * c.dim * sizeof(float)));
+        }
         CU(cudaGetLastError());
         CU(cudaStreamSynchronize(stream));
         return 0;
@@ -1016,7 +1074,10 @@ struct Backend {
         if (!c.fp8) pack_bf<<<grid(narrow), Threads, 0, stream>>>(memory, bf_memory, narrow);
         CU(gemm(n, d, m, memory, p[Mem].w, x, false, false, 1, 0, bf_memory, p[Mem].bf));
         assemble<<<n, Threads, 0, stream>>>(c, input, p[Emb].bf, p[Dist].bf, p[Role].bf, x, rms);
-        forward_layers<<<n, Threads, 2 * d * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
+        if (d == 8192)
+            forward_layers<true><<<n, 1024, 2 * d * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
+        else
+            forward_layers<false><<<n, Threads, 2 * d * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
         if (!c.fp8) {
             pack_bf<<<grid(wide), Threads, 0, stream>>>(x, bf_x, wide);
             pack_bf<<<grid(wide), Threads, 0, stream>>>(y, bf_y, wide);
@@ -1044,7 +1105,10 @@ struct Backend {
         CU(gemm(n, d, m, dz, p[Out].w, dy, false, true, 1, 0, bf_dz, p[Out].bf));
         CU(gemm(n, d, m, front, p[Mid1].w, dy, false, true, -1, 1, bf_front, p[Mid1].bf));
         CU(gemm(n, d, m, front, p[Mid0].w, dx, false, true, 1, 0, bf_front, p[Mid0].bf));
-        reverse_layers<<<n, Threads, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
+        if (d == 8192)
+            reverse_layers<true><<<n, 1024, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
+        else
+            reverse_layers<false><<<n, Threads, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
         input_grad<<<n, Threads, 0, stream>>>(c, input, x, rms, dy, dx, p[Emb].g, p[Dist].g, p[Role].g);
         CU(gemm(m, d, n, memory, dx, p[Mem].g, true, false, 1, 1, bf_memory));
         return 0;

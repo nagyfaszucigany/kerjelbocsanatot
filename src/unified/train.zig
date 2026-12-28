@@ -275,6 +275,20 @@ pub const Trainer = struct {
         return self.finishStep(self.batch.count, grad_norm, lr, started);
     }
 
+    fn packedSample(self: *Trainer, slot: usize) ?data.Sample {
+        const records = self.dataset.recordCount(0);
+        const slots = self.streams.len;
+        const each = records / slots;
+        const remainder = records % slots;
+        const rounds = each + @intFromBool(remainder != 0);
+        if (rounds == 0) return null;
+        const row = self.cursor.steps % rounds;
+        const length = each + @intFromBool(slot < remainder);
+        if (row >= length) return null;
+        const ordinal = slot * each + @min(slot, remainder) + row;
+        return self.dataset.sampleRecord(0, @intCast(ordinal), self.rc.model.window + 1, &self.generator);
+    }
+
     fn stepCuda(self: *Trainer, started: i64) !Stats {
         const c = self.rc.model;
         const tc = self.rc.train;
@@ -286,12 +300,17 @@ pub const Trainer = struct {
         self.weight_acc = 0;
         for (self.streams, 0..) |*stream, slot| {
             if (batch.count == batch.limit) break;
-            const sample = self.sampler.next(@intCast(slot), c.window + 1, 1, 0.5);
+            const sample = if (self.rc.packed_corpus)
+                self.packedSample(slot) orelse continue
+            else
+                self.sampler.next(@intCast(slot), c.window + 1, 1, 0.5);
             if (sample.length < 2) continue;
             const view = self.dataset.view(sample) catch continue;
             if (view.tokens.len < 2) continue;
             const doc = (@as(u64, sample.shard) << 32) | sample.record;
-            if (stream.doc_id != doc or stream.position != sample.offset) {
+            if (self.rc.packed_corpus) {
+                stream.position = self.cursor.steps * c.window;
+            } else if (stream.doc_id != doc or stream.position != sample.offset) {
                 stream.resetBatch(sample.offset);
             }
             stream.doc_id = doc;

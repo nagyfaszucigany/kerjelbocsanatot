@@ -145,7 +145,6 @@ pub const Stream = struct {
             self.pushText(token);
             self.position += 1;
         }
-        self.relational_countdown -|= @as(u32, @intCast(tokens.len - 1));
         self.runRelational();
     }
 

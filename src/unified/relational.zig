@@ -24,18 +24,18 @@ pub const Pattern = struct {
 pub const patterns = [_]Pattern{
     Pattern{ .words = &.{ "is", "a" }, .relation = "isa", .cardinality = .single },
     Pattern{ .words = &.{ "is", "an" }, .relation = "isa", .cardinality = .single },
-    Pattern{ .words = &.{ "is" }, .relation = "is", .cardinality = .single },
-    Pattern{ .words = &.{ "has" }, .relation = "has", .cardinality = .multiple },
-    Pattern{ .words = &.{ "contains" }, .relation = "contains", .cardinality = .multiple },
+    Pattern{ .words = &.{"is"}, .relation = "is", .cardinality = .single },
+    Pattern{ .words = &.{"has"}, .relation = "has", .cardinality = .multiple },
+    Pattern{ .words = &.{"contains"}, .relation = "contains", .cardinality = .multiple },
     Pattern{ .words = &.{ "belongs", "to" }, .relation = "belongs", .cardinality = .single },
     Pattern{ .words = &.{ "located", "in" }, .relation = "located", .cardinality = .single },
     Pattern{ .words = &.{ "works", "at" }, .relation = "works", .cardinality = .single },
-    Pattern{ .words = &.{ "created" }, .relation = "created", .cardinality = .multiple },
-    Pattern{ .words = &.{ "owns" }, .relation = "owns", .cardinality = .multiple },
+    Pattern{ .words = &.{"created"}, .relation = "created", .cardinality = .multiple },
+    Pattern{ .words = &.{"owns"}, .relation = "owns", .cardinality = .multiple },
     Pattern{ .words = &.{ "capital", "of" }, .relation = "capital", .cardinality = .single },
-    Pattern{ .words = &.{ "requires" }, .relation = "requires", .cardinality = .multiple },
-    Pattern{ .words = &.{ "causes" }, .relation = "causes", .cardinality = .multiple },
-    Pattern{ .words = &.{ "equals" }, .relation = "equals", .cardinality = .single },
+    Pattern{ .words = &.{"requires"}, .relation = "requires", .cardinality = .multiple },
+    Pattern{ .words = &.{"causes"}, .relation = "causes", .cardinality = .multiple },
+    Pattern{ .words = &.{"equals"}, .relation = "equals", .cardinality = .single },
     Pattern{ .words = &.{"van"}, .relation = "is", .cardinality = .single },
 };
 
@@ -255,18 +255,17 @@ pub const Relational = struct {
 
     pub fn contradictionCount(self: *Relational) u32 {
         var count: u32 = 0;
-        var i: usize = 0;
-        while (i < self.triples.items.len) : (i += 1) {
-            const a = self.triples.items[i];
-            if (a.valid_to != std.math.maxInt(u64)) continue;
-            var j: usize = i + 1;
-            while (j < self.triples.items.len) : (j += 1) {
-                const b = self.triples.items[j];
-                if (b.valid_to != std.math.maxInt(u64)) continue;
-                if (!std.mem.eql(u8, a.subject, b.subject)) continue;
-                if (!std.mem.eql(u8, a.predicate, b.predicate)) continue;
-                if (a.cardinality != .single) continue;
-                if (!std.mem.eql(u8, a.object, b.object)) count += 1;
+        var subjects = self.by_subject.valueIterator();
+        while (subjects.next()) |list| {
+            for (list.items, 0..) |index_value, i| {
+                const a = self.triples.items[index_value];
+                if (a.cardinality != .single or a.valid_to != std.math.maxInt(u64)) continue;
+                for (list.items[i + 1 ..]) |other_value| {
+                    const b = self.triples.items[other_value];
+                    if (b.valid_to != std.math.maxInt(u64)) continue;
+                    if (!std.mem.eql(u8, a.predicate, b.predicate)) continue;
+                    if (!std.mem.eql(u8, a.object, b.object)) count += 1;
+                }
             }
         }
         return count;

@@ -172,6 +172,7 @@ def train(dataset: str, save_dir: str, options: str, resume: bool):
         save_dir,
         f"total_tokens={POSITIONS}",
         "ckpt_tokens=0",
+        "packed_corpus=1",
         *shlex.split(options),
         f"resume={int(resume)}",
     ]

@@ -15,7 +15,7 @@
 using Bf = __nv_bfloat16;
 
 struct Config {
-    unsigned vocab, dim, layers, banks, knots, latent, dist, roles, tile, capacity, shortlist, fp8, reversible_tc;
+    unsigned vocab, dim, layers, banks, knots, latent, dist, roles, tile, capacity, shortlist, fp8, reversible_tc, layer_span;
     float s_lo, s_hi, t_lo, t_hi, mid, vol;
 };
 
@@ -273,7 +273,7 @@ __global__ void assemble(Config c, const Input *input, const Bf *emb, const Bf *
 template<bool Wide, bool Tensor = false>
 __global__ __launch_bounds__(Wide ? 1024 : Threads) void forward_layers(Config c, const Input *input, const float *x0, float *y, float *det,
                                const unsigned *perm, const unsigned *ss, const unsigned *st,
-                               const float *scale, const float *shift) {
+                               const float *scale, const float *shift, unsigned first, unsigned end) {
     constexpr unsigned Block = Wide ? 1024 : Threads;
     extern __shared__ __align__(32) float shared[];
     float *x = shared, *uv = x + c.dim;
@@ -287,7 +287,7 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void forward_layers(Config c
     float acc = 0;
     for (unsigned i = threadIdx.x; i < c.dim; i += Block) x[row_index<Wide>(i)] = x0[base + i];
     __syncthreads();
-    for (unsigned l = 0; l < c.layers; ++l) {
+    for (unsigned l = first; l < end; ++l) {
         size_t p = size_t(l) * h, b = (size_t(l) * c.banks + bank) * h * c.knots;
         for (unsigned i = threadIdx.x; i < h; i += Block) {
             float q = knot(scale + b + size_t(i) * c.knots, c.knots, x[row_index<Wide>(h + ss[p + i])], c.s_lo, c.s_hi, scale_step).value;
@@ -306,13 +306,13 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void forward_layers(Config c
     }
     for (unsigned i = threadIdx.x; i < c.dim; i += Block) y[base + i] = x[row_index<Wide>(i)];
     float value = sum_block<Block>(acc);
-    if (threadIdx.x == 0) det[row] = value;
+    if (threadIdx.x == 0) det[row] = first ? det[row] + value : value;
 }
 
 template<bool Wide, bool Tensor = false>
-__global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c, const Input *input, const float *y, float *dy, const float *det,
+__global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c, const Input *input, float *y, float *dy, const float *det,
                                const unsigned *inv, const unsigned *ss, const unsigned *st,
-                               const float *scale, const float *shift, float *ds, float *dt) {
+                               const float *scale, const float *shift, float *ds, float *dt, unsigned first, unsigned end) {
     constexpr unsigned Block = Wide ? 1024 : Threads;
     extern __shared__ __align__(32) float shared[];
     float *x = shared, *g = x + c.dim, *uv = g + c.dim;
@@ -330,7 +330,7 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c
         g[row_index<Wide>(i)] = dy[base + i];
     }
     __syncthreads();
-    for (unsigned l = c.layers; l-- > 0;) {
+    for (unsigned l = end; l-- > first;) {
         size_t p = size_t(l) * h, b = (size_t(l) * c.banks + bank) * h * c.knots;
         transform<Wide, Tensor>(x, c.dim, scratch);
         transform<Wide, Tensor>(g, c.dim, scratch);
@@ -365,7 +365,10 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c
         }
         __syncthreads();
     }
-    for (unsigned i = threadIdx.x; i < c.dim; i += Block) dy[base + i] = g[row_index<Wide>(i)];
+    for (unsigned i = threadIdx.x; i < c.dim; i += Block) {
+        dy[base + i] = g[row_index<Wide>(i)];
+        if (first) y[base + i] = x[row_index<Wide>(i)];
+    }
 }
 
 __global__ void input_grad(Config c, const Input *input, const float *x, const float *rms,
@@ -668,6 +671,45 @@ __device__ float2 update_moment(Parameter p, Settings s, float factor, size_t gr
             m_sq = fmaf(m[1], m[1], m_sq);
             w_sq = fmaf(w[1], w[1], w_sq);
         }
+    } else if constexpr (Block == 8) {
+        float gradients[8], diag[8], l[36], u[8];
+        bool valid = true;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) gradients[i] = fmaf(s.weight_decay, w[i], factor * g[i]);
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            unsigned ib = i * (i + 1) / 2;
+            float rhs = gradients[i] * root;
+            #pragma unroll
+            for (unsigned j = 0; j <= i; ++j) {
+                unsigned jb = j * (j + 1) / 2;
+                size_t index = size_t(ib + j) * pitch;
+                float a = fisher_update(f[index], gradients[i], gradients[j], s.decay);
+                f[index] = a;
+                if (i == j) diag[i] = a + damp;
+                if (valid) {
+                    #pragma unroll
+                    for (unsigned k = 0; k < j; ++k) a -= l[ib + k] * l[jb + k];
+                    if (i == j) {
+                        valid = a + damp > 1e-12f;
+                        if (valid) {
+                            l[ib + i] = sqrtf(a + damp);
+                            u[i] = rhs / l[ib + i];
+                        }
+                    } else {
+                        l[ib + j] = a / l[jb + j];
+                        rhs -= l[ib + j] * u[j];
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            float value = valid ? u[i] : gradients[i] * root * rsqrtf(fmaxf(diag[i], 1e-12f));
+            m[i] = fmaf(s.momentum, m[i], (1 - s.momentum) * value);
+            m_sq = fmaf(m[i], m[i], m_sq);
+            w_sq = fmaf(w[i], w[i], w_sq);
+        }
     } else {
         for (unsigned i = 0; i < b; ++i) {
             float a = fmaf(s.weight_decay, w[i], factor * g[i]);
@@ -734,6 +776,7 @@ __global__ void optimize_parameters(const Parameter *parameters, Settings s, flo
             float2 sums;
             if (p.block == 1) sums = update_moment<1>(p, s, factor, j);
             else if (p.block == 2) sums = update_moment<2>(p, s, factor, j);
+            else if (p.block == 8) sums = update_moment<8>(p, s, factor, j);
             else sums = update_moment<0>(p, s, factor, j);
             w_sq += sums.x;
             m_sq += sums.y;
@@ -1159,12 +1202,17 @@ struct Backend {
         if (!c.fp8) pack_bf<<<grid(narrow), Threads, 0, stream>>>(memory, bf_memory, narrow);
         CU(gemm(n, d, m, memory, p[Mem].w, x, false, false, 1, 0, bf_memory, p[Mem].bf));
         assemble<<<n, Threads, 0, stream>>>(c, input, p[Emb].bf, p[Dist].bf, p[Role].bf, x, rms);
-        if (d == 8192 && c.reversible_tc)
-            forward_layers<true, true><<<n, 1024, (2 * d + WmmaFloats) * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
-        else if (d == 8192)
-            forward_layers<true><<<n, 1024, 2 * d * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
-        else
-            forward_layers<false><<<n, Threads, 2 * d * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
+        const unsigned span = c.layer_span ? std::min(c.layer_span, c.layers) : c.layers;
+        for (unsigned first = 0; first < c.layers; first += span) {
+            unsigned end = std::min(first + span, c.layers);
+            const float *source = first ? y : x;
+            if (d == 8192 && c.reversible_tc)
+                forward_layers<true, true><<<n, 1024, (2 * d + WmmaFloats) * sizeof(float), stream>>>(c, input, source, y, det, perm, ss, st, p[Scale].w, p[Shift].w, first, end);
+            else if (d == 8192)
+                forward_layers<true><<<n, 1024, 2 * d * sizeof(float), stream>>>(c, input, source, y, det, perm, ss, st, p[Scale].w, p[Shift].w, first, end);
+            else
+                forward_layers<false><<<n, Threads, 2 * d * sizeof(float), stream>>>(c, input, source, y, det, perm, ss, st, p[Scale].w, p[Shift].w, first, end);
+        }
         if (!c.fp8) {
             pack_bf<<<grid(wide), Threads, 0, stream>>>(x, bf_x, wide);
             pack_bf<<<grid(wide), Threads, 0, stream>>>(y, bf_y, wide);
@@ -1192,12 +1240,16 @@ struct Backend {
         CU(gemm(n, d, m, dz, p[Out].w, dy, false, true, 1, 0, bf_dz, p[Out].bf));
         CU(gemm(n, d, m, front, p[Mid1].w, dy, false, true, -1, 1, bf_front, p[Mid1].bf));
         CU(gemm(n, d, m, front, p[Mid0].w, dx, false, true, 1, 0, bf_front, p[Mid0].bf));
-        if (d == 8192 && c.reversible_tc)
-            reverse_layers<true, true><<<n, 1024, (3 * d + WmmaFloats) * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
-        else if (d == 8192)
-            reverse_layers<true><<<n, 1024, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
-        else
-            reverse_layers<false><<<n, Threads, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
+        for (unsigned end = c.layers; end != 0;) {
+            unsigned first = end > span ? end - span : 0;
+            if (d == 8192 && c.reversible_tc)
+                reverse_layers<true, true><<<n, 1024, (3 * d + WmmaFloats) * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g, first, end);
+            else if (d == 8192)
+                reverse_layers<true><<<n, 1024, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g, first, end);
+            else
+                reverse_layers<false><<<n, Threads, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g, first, end);
+            end = first;
+        }
         input_grad<<<n, Threads, 0, stream>>>(c, input, x, rms, dy, dx, p[Emb].g, p[Dist].g, p[Role].g);
         CU(gemm(m, d, n, memory, dx, p[Mem].g, true, false, 1, 1, bf_memory));
         return 0;

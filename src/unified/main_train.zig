@@ -68,6 +68,8 @@ fn applyOption(rc: *cfg.RunConfig, key: []const u8, value: []const u8) !void {
         rc.cuda_fp8 = std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true");
     } else if (std.mem.eql(u8, key, "cuda_reversible_tc")) {
         rc.cuda_reversible_tc = std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true");
+    } else if (std.mem.eql(u8, key, "cuda_layer_span")) {
+        rc.cuda_layer_span = try std.fmt.parseInt(u32, value, 10);
     } else if (std.mem.eql(u8, key, "packed_corpus")) {
         rc.packed_corpus = std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "true");
     } else if (std.mem.eql(u8, key, "resume")) {
@@ -95,7 +97,7 @@ pub fn main() !void {
     if (args.len < 3) {
         stdout.writeAll(
             \\usage: jaide-unified-train <data_dir> <save_dir> [key=value ...]
-            \\keys: dim layers banks knots latent slots window batch threads lr lr_min total_tokens warmup_tokens ckpt_tokens log_every eval_every seed probe_every relational_every clip weight_decay trust fisher_block fisher_damp fisher_decay spectral_every mid_weight vol_weight assistant_weight context_weight cuda_tile cuda_clusters fp8 cuda_reversible_tc packed_corpus resume
+            \\keys: dim layers banks knots latent slots window batch threads lr lr_min total_tokens warmup_tokens ckpt_tokens log_every eval_every seed probe_every relational_every clip weight_decay trust fisher_block fisher_damp fisher_decay spectral_every mid_weight vol_weight assistant_weight context_weight cuda_tile cuda_clusters fp8 cuda_reversible_tc cuda_layer_span packed_corpus resume
             \\
         ) catch {};
         return;

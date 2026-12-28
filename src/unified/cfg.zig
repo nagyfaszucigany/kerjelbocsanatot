@@ -221,6 +221,7 @@ pub const RunConfig = struct {
     cuda_clusters: u32 = 4,
     cuda_fp8: bool = false,
     cuda_reversible_tc: bool = false,
+    cuda_layer_span: u32 = 0,
     packed_corpus: bool = false,
     model: ModelConfig = .{},
     train: TrainConfig = .{},

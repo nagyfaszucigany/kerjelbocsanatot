@@ -29,7 +29,7 @@ SOURCE = (
     .add_local_dir(ROOT / "src", "/opt/jaide-src/src", copy=True)
     .add_local_file(ROOT / CORPUS.name, str(CORPUS), copy=True)
     .workdir("/opt/jaide-src")
-    .run_commands("python -m ziglang build unified -Doptimize=ReleaseFast --prefix /opt/jaide")
+    .run_commands("python -m ziglang build unified -Dcpu=baseline -Doptimize=ReleaseSafe --prefix /opt/jaide")
 )
 
 IMAGE = (
@@ -43,7 +43,7 @@ IMAGE = (
     .workdir("/opt/jaide-src")
     .run_commands(
         "python -m ziglang build unified -Dunified-cuda=true -Dcuda-arch=sm_100 "
-        "-Doptimize=ReleaseFast --prefix /opt/jaide"
+        "-Dcpu=baseline -Doptimize=ReleaseFast --prefix /opt/jaide"
     )
 )
 

@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <math_constants.h>
+#include <mma.h>
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cub/cub.cuh>
@@ -14,7 +15,7 @@
 using Bf = __nv_bfloat16;
 
 struct Config {
-    unsigned vocab, dim, layers, banks, knots, latent, dist, roles, tile, capacity, shortlist, fp8;
+    unsigned vocab, dim, layers, banks, knots, latent, dist, roles, tile, capacity, shortlist, fp8, reversible_tc;
     float s_lo, s_hi, t_lo, t_hi, mid, vol;
 };
 
@@ -171,9 +172,84 @@ __device__ void hadamard_wide(float *x) {
     __syncthreads();
 }
 
-template<bool Wide>
-__device__ void transform(float *x, unsigned dim) {
-    if constexpr (Wide) hadamard_wide(x);
+constexpr unsigned WmmaTileFloats = 384;
+constexpr unsigned WmmaFloats = 32 * WmmaTileFloats + 128;
+
+__device__ Bf *hadamard_signs(float *scratch) {
+    return reinterpret_cast<Bf *>(scratch + 32 * WmmaTileFloats);
+}
+
+__device__ void init_hadamard_signs(float *scratch) {
+    unsigned i = threadIdx.x;
+    if (i < 256) hadamard_signs(scratch)[i] = __float2bfloat16_rn(__popc((i >> 4) & (i & 15)) & 1 ? -1.0f : 1.0f);
+}
+
+template<unsigned Shift>
+__device__ unsigned tensor_hadamard_index(unsigned warp, unsigned i) {
+    unsigned rest = warp * 16 + (i >> 4);
+    unsigned mask = (1u << Shift) - 1;
+    return row_index<true>((rest & mask) | ((rest & ~mask) << 4) | ((i & 15) << Shift));
+}
+
+template<unsigned Shift>
+__device__ void tensor_hadamard_pass(float *x, float *scratch,
+        const nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, Bf, nvcuda::wmma::row_major> &signs) {
+    using namespace nvcuda::wmma;
+    unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float *tile = scratch + warp * WmmaTileFloats;
+    Bf *packed = reinterpret_cast<Bf *>(tile);
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        unsigned i = lane + 32 * j;
+        float value = x[tensor_hadamard_index<Shift>(warp, i)];
+        Bf hi = __float2bfloat16_rn(value);
+        float residual = value - float(hi);
+        Bf lo = __float2bfloat16_rn(residual);
+        packed[i] = hi;
+        packed[256 + i] = lo;
+        packed[512 + i] = __float2bfloat16_rn(residual - float(lo));
+    }
+    __syncwarp();
+    fragment<matrix_a, 16, 16, 16, Bf, row_major> input;
+    fragment<accumulator, 16, 16, 16, float> result;
+    fill_fragment(result, 0.0f);
+    #pragma unroll
+    for (unsigned j = 0; j < 3; ++j) {
+        load_matrix_sync(input, packed + 256 * j, 16);
+        mma_sync(result, input, signs, result);
+    }
+    store_matrix_sync(tile, result, 16, mem_row_major);
+    __syncwarp();
+    #pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        unsigned i = lane + 32 * j;
+        x[tensor_hadamard_index<Shift>(warp, i)] = tile[i];
+    }
+    __syncthreads();
+}
+
+__device__ void hadamard_tensor(float *x, float *scratch) {
+    using namespace nvcuda::wmma;
+    fragment<matrix_b, 16, 16, 16, Bf, row_major> signs;
+    load_matrix_sync(signs, hadamard_signs(scratch), 16);
+    tensor_hadamard_pass<0>(x, scratch, signs);
+    tensor_hadamard_pass<4>(x, scratch, signs);
+    tensor_hadamard_pass<8>(x, scratch, signs);
+    #pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned a = row_index<true>(threadIdx.x + 1024 * j);
+        unsigned b = a + 4096;
+        float lo = x[a], hi = x[b];
+        x[a] = (lo + hi) * 0.011048543456039806f;
+        x[b] = (lo - hi) * 0.011048543456039806f;
+    }
+    __syncthreads();
+}
+
+template<bool Wide, bool Tensor>
+__device__ void transform(float *x, unsigned dim, float *scratch) {
+    if constexpr (Tensor) hadamard_tensor(x, scratch);
+    else if constexpr (Wide) hadamard_wide(x);
     else hadamard(x, dim);
 }
 
@@ -194,13 +270,15 @@ __global__ void assemble(Config c, const Input *input, const Bf *emb, const Bf *
     for (unsigned i = threadIdx.x; i < c.dim; i += Threads) x[base + i] *= inv;
 }
 
-template<bool Wide>
+template<bool Wide, bool Tensor = false>
 __global__ __launch_bounds__(Wide ? 1024 : Threads) void forward_layers(Config c, const Input *input, const float *x0, float *y, float *det,
                                const unsigned *perm, const unsigned *ss, const unsigned *st,
                                const float *scale, const float *shift) {
     constexpr unsigned Block = Wide ? 1024 : Threads;
-    extern __shared__ float shared[];
+    extern __shared__ __align__(32) float shared[];
     float *x = shared, *uv = x + c.dim;
+    float *scratch = uv + c.dim;
+    if constexpr (Tensor) init_hadamard_signs(scratch);
     unsigned row = blockIdx.x, h = c.dim / 2;
     unsigned bank = input[row].bank % c.banks;
     float scale_step = (c.knots - 1) / (c.s_hi - c.s_lo);
@@ -224,20 +302,22 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void forward_layers(Config c
         __syncthreads();
         for (unsigned i = threadIdx.x; i < c.dim; i += Block) x[row_index<Wide>(i)] = uv[perm[2 * p + i]];
         __syncthreads();
-        transform<Wide>(x, c.dim);
+        transform<Wide, Tensor>(x, c.dim, scratch);
     }
     for (unsigned i = threadIdx.x; i < c.dim; i += Block) y[base + i] = x[row_index<Wide>(i)];
     float value = sum_block<Block>(acc);
     if (threadIdx.x == 0) det[row] = value;
 }
 
-template<bool Wide>
+template<bool Wide, bool Tensor = false>
 __global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c, const Input *input, const float *y, float *dy, const float *det,
                                const unsigned *inv, const unsigned *ss, const unsigned *st,
                                const float *scale, const float *shift, float *ds, float *dt) {
     constexpr unsigned Block = Wide ? 1024 : Threads;
-    extern __shared__ float shared[];
+    extern __shared__ __align__(32) float shared[];
     float *x = shared, *g = x + c.dim, *uv = g + c.dim;
+    float *scratch = uv + c.dim;
+    if constexpr (Tensor) init_hadamard_signs(scratch);
     unsigned row = blockIdx.x, h = c.dim / 2;
     unsigned bank = input[row].bank % c.banks;
     float scale_step = (c.knots - 1) / (c.s_hi - c.s_lo);
@@ -252,8 +332,8 @@ __global__ __launch_bounds__(Wide ? 1024 : Threads) void reverse_layers(Config c
     __syncthreads();
     for (unsigned l = c.layers; l-- > 0;) {
         size_t p = size_t(l) * h, b = (size_t(l) * c.banks + bank) * h * c.knots;
-        transform<Wide>(x, c.dim);
-        transform<Wide>(g, c.dim);
+        transform<Wide, Tensor>(x, c.dim, scratch);
+        transform<Wide, Tensor>(g, c.dim, scratch);
         const unsigned *pi = inv + 2 * p;
         for (unsigned i = threadIdx.x; i < c.dim; i += Block) uv[i] = x[row_index<Wide>(pi[i])];
         __syncthreads();
@@ -962,7 +1042,12 @@ struct Backend {
         CU(host(host_memory, size_t(c.capacity) * c.latent));
         CU(host(host_latent, size_t(c.capacity) * c.latent));
         CU(host(host_norm, 1));
-        if (c.dim == 8192) {
+        if (c.dim == 8192 && c.reversible_tc) {
+            CU(cudaFuncSetAttribute(forward_layers<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (2 * c.dim + WmmaFloats) * sizeof(float)));
+            CU(cudaFuncSetAttribute(reverse_layers<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (3 * c.dim + WmmaFloats) * sizeof(float)));
+        } else if (c.dim == 8192) {
             CU(cudaFuncSetAttribute(forward_layers<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 2 * c.dim * sizeof(float)));
             CU(cudaFuncSetAttribute(reverse_layers<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 3 * c.dim * sizeof(float)));
         } else {
@@ -1074,7 +1159,9 @@ struct Backend {
         if (!c.fp8) pack_bf<<<grid(narrow), Threads, 0, stream>>>(memory, bf_memory, narrow);
         CU(gemm(n, d, m, memory, p[Mem].w, x, false, false, 1, 0, bf_memory, p[Mem].bf));
         assemble<<<n, Threads, 0, stream>>>(c, input, p[Emb].bf, p[Dist].bf, p[Role].bf, x, rms);
-        if (d == 8192)
+        if (d == 8192 && c.reversible_tc)
+            forward_layers<true, true><<<n, 1024, (2 * d + WmmaFloats) * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
+        else if (d == 8192)
             forward_layers<true><<<n, 1024, 2 * d * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
         else
             forward_layers<false><<<n, Threads, 2 * d * sizeof(float), stream>>>(c, input, x, y, det, perm, ss, st, p[Scale].w, p[Shift].w);
@@ -1105,7 +1192,9 @@ struct Backend {
         CU(gemm(n, d, m, dz, p[Out].w, dy, false, true, 1, 0, bf_dz, p[Out].bf));
         CU(gemm(n, d, m, front, p[Mid1].w, dy, false, true, -1, 1, bf_front, p[Mid1].bf));
         CU(gemm(n, d, m, front, p[Mid0].w, dx, false, true, 1, 0, bf_front, p[Mid0].bf));
-        if (d == 8192)
+        if (d == 8192 && c.reversible_tc)
+            reverse_layers<true, true><<<n, 1024, (3 * d + WmmaFloats) * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
+        else if (d == 8192)
             reverse_layers<true><<<n, 1024, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);
         else
             reverse_layers<false><<<n, Threads, 3 * d * sizeof(float), stream>>>(c, input, y, dy, det, inv, ss, st, p[Scale].w, p[Shift].w, p[Scale].g, p[Shift].g);

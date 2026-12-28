@@ -29,7 +29,11 @@ SOURCE = (
     .add_local_dir(ROOT / "src", "/opt/jaide-src/src", copy=True)
     .add_local_file(ROOT / CORPUS.name, str(CORPUS), copy=True)
     .workdir("/opt/jaide-src")
-    .run_commands("python -m ziglang build unified -Dcpu=baseline -Doptimize=ReleaseSafe --prefix /opt/jaide")
+    .run_commands(
+        "mkdir -p /opt/jaide/bin",
+        "python -m ziglang build-exe src/unified/main_prepare.zig -O ReleaseSafe "
+        "-mcpu baseline -lc -femit-bin=/opt/jaide/bin/jaide-unified-prepare",
+    )
 )
 
 IMAGE = (
@@ -139,6 +143,7 @@ def prepare(dataset: str):
                 sample,
                 str(WINDOW),
                 str(POSITIONS),
+                "8",
             ]
             with subprocess.Popen(args, stdin=subprocess.PIPE, bufsize=1 << 20) as process:
                 try:

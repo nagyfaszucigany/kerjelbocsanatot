@@ -406,6 +406,7 @@ pub const PrepareOptions = struct {
     vocab_sample: ?[]const u8 = null,
     pack_window: u32 = 0,
     target_positions: u64 = 0,
+    threads: u32 = 1,
 };
 
 const JsonDoc = struct {
@@ -454,6 +455,91 @@ fn looksHungarian(bytes: []const u8) bool {
     return hits * 40 > bytes.len;
 }
 
+const PreparedDoc = struct {
+    tokens: []const u32,
+    roles: []const u8,
+    category: u32,
+    digest: u64,
+};
+
+fn encodeDoc(alloc: std.mem.Allocator, vocab: *text_mod.Vocab, line: []const u8) !?PreparedDoc {
+    if (std.mem.trim(u8, line, " \r\t").len == 0) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const object = parsed.value.object;
+    var messages: std.ArrayListUnmanaged(Message) = .{};
+    defer {
+        for (messages.items) |message| {
+            alloc.free(message.role);
+            alloc.free(message.content);
+        }
+        messages.deinit(alloc);
+    }
+    var plain_text: ?[]u8 = null;
+    defer if (plain_text) |t| alloc.free(t);
+    var category: u32 = 0;
+    if (object.get("category")) |value| {
+        if (value == .string) category = cfg.categoryIndex(value.string);
+    }
+    if (object.get("messages")) |value| {
+        if (value == .array) {
+            for (value.array.items) |item| {
+                if (try parseMessage(alloc, item)) |message| try messages.append(alloc, message);
+            }
+        }
+    } else if (object.get("conversations")) |value| {
+        if (value == .array) {
+            for (value.array.items) |item| {
+                if (try parseMessage(alloc, item)) |message| try messages.append(alloc, message);
+            }
+        }
+    }
+    if (object.get("text")) |value| {
+        if (value == .string) plain_text = try text_mod.normalize(alloc, value.string);
+    } else if (object.get("content")) |value| {
+        if (value == .string) plain_text = try text_mod.normalize(alloc, value.string);
+    }
+    if (messages.items.len == 0 and plain_text == null) return null;
+    var hash_state = std.hash.Wyhash.init(0x9E3779B97F4A7C15);
+    var tokens: std.ArrayListUnmanaged(u32) = .{};
+    var roles: std.ArrayListUnmanaged(u8) = .{};
+    try tokens.append(alloc, cfg.bos_token);
+    try roles.append(alloc, cfg.role_text);
+    if (messages.items.len > 0) {
+        var hungarian = false;
+        for (messages.items) |message| {
+            if (looksHungarian(message.content)) hungarian = true;
+            hash_state.update(message.content);
+            const role = roleOf(message.role);
+            try tokens.append(alloc, cfg.sep_token);
+            try roles.append(alloc, role);
+            const before = tokens.items.len;
+            try vocab.encodeChunks(&tokens, alloc, message.content);
+            try roles.resize(alloc, tokens.items.len);
+            @memset(roles.items[before..], role);
+            try tokens.append(alloc, cfg.sep_token);
+            try roles.append(alloc, role);
+        }
+        if (category == 0) category = if (hungarian) 2 else 1;
+    } else {
+        const body = plain_text.?;
+        hash_state.update(body);
+        const before = tokens.items.len;
+        try vocab.encodeChunks(&tokens, alloc, body);
+        try roles.resize(alloc, tokens.items.len);
+        @memset(roles.items[before..], cfg.role_text);
+        if (category == 0) category = if (looksHungarian(body)) 2 else 0;
+    }
+    try tokens.append(alloc, cfg.eos_token);
+    try roles.append(alloc, cfg.role_text);
+    return .{ .tokens = tokens.items, .roles = roles.items, .category = category, .digest = hash_state.final() };
+}
+
+fn encodeGroup(alloc: std.mem.Allocator, vocab: *text_mod.Vocab, lines: []const []const u8, results: []anyerror!?PreparedDoc) void {
+    for (lines, results) |line, *result| result.* = encodeDoc(alloc, vocab, line);
+}
+
 pub fn prepare(alloc: std.mem.Allocator, options: PrepareOptions, printer: anytype) !void {
     const sample_file = try io.open(options.vocab_sample orelse options.corpus);
     const sample = try alloc.alloc(u8, options.sample_bytes);
@@ -481,10 +567,6 @@ pub fn prepare(alloc: std.mem.Allocator, options: PrepareOptions, printer: anyty
     defer if (!from_stdin) file.close();
     var buffered = std.io.bufferedReader(file.reader());
     const reader = buffered.reader();
-    var tokens: std.ArrayListUnmanaged(u32) = .{};
-    defer tokens.deinit(alloc);
-    var roles: std.ArrayListUnmanaged(u8) = .{};
-    defer roles.deinit(alloc);
     const packed_tokens = try alloc.alloc(u32, @as(usize, options.pack_window) + 1);
     defer alloc.free(packed_tokens);
     const packed_roles = try alloc.alloc(u8, packed_tokens.len);
@@ -493,111 +575,74 @@ pub fn prepare(alloc: std.mem.Allocator, options: PrepareOptions, printer: anyty
     var documents: u64 = 0;
     var written: u64 = 0;
     var positions: u64 = 0;
-    while (try reader.readUntilDelimiterOrEofAlloc(alloc, '\n', 64 * 1024 * 1024)) |line| {
-        defer alloc.free(line);
-        if (std.mem.trim(u8, line, " \r\t").len == 0) continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch continue;
-        defer parsed.deinit();
-        if (parsed.value != .object) continue;
-        const object = parsed.value.object;
-        var messages: std.ArrayListUnmanaged(Message) = .{};
-        defer {
-            for (messages.items) |message| {
-                alloc.free(message.role);
-                alloc.free(message.content);
+    var pool: std.Thread.Pool = undefined;
+    try pool.init(.{ .allocator = alloc, .n_jobs = options.threads });
+    defer pool.deinit();
+    const group_size = 64;
+    const batch_lines = @as(usize, options.threads) * group_size;
+    const arenas = try alloc.alloc(std.heap.ArenaAllocator, options.threads);
+    defer alloc.free(arenas);
+    for (arenas) |*arena| arena.* = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer for (arenas) |*arena| arena.deinit();
+    var lines_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer lines_arena.deinit();
+    const lines = try alloc.alloc([]const u8, batch_lines);
+    defer alloc.free(lines);
+    const results = try alloc.alloc(anyerror!?PreparedDoc, batch_lines);
+    defer alloc.free(results);
+    while (options.target_positions == 0 or positions < options.target_positions) {
+        _ = lines_arena.reset(.retain_capacity);
+        var used: usize = 0;
+        while (used < lines.len) : (used += 1) {
+            lines[used] = (try reader.readUntilDelimiterOrEofAlloc(lines_arena.allocator(), '\n', 64 * 1024 * 1024)) orelse break;
+        }
+        if (used == 0) break;
+        var group: std.Thread.WaitGroup = .{};
+        var first: usize = 0;
+        var task: usize = 0;
+        while (first < used) : (task += 1) {
+            const last = @min(first + group_size, used);
+            const arena = &arenas[task];
+            _ = arena.reset(.retain_capacity);
+            pool.spawnWg(&group, encodeGroup, .{ arena.allocator(), &vocab, lines[first..last], results[first..last] });
+            first = last;
+        }
+        pool.waitAndWork(&group);
+        for (results[0..used]) |result| {
+            const doc = (try result) orelse continue;
+            if (options.dedupe) {
+                const seen_result = try seen.getOrPut(alloc, doc.digest);
+                if (seen_result.found_existing) continue;
             }
-            messages.deinit(alloc);
-        }
-        var plain_text: ?[]u8 = null;
-        defer if (plain_text) |t| alloc.free(t);
-        var category: u32 = 0;
-        if (object.get("category")) |value| {
-            if (value == .string) category = cfg.categoryIndex(value.string);
-        }
-        if (object.get("messages")) |value| {
-            if (value == .array) {
-                for (value.array.items) |item| {
-                    if (try parseMessage(alloc, item)) |message| try messages.append(alloc, message);
+            documents += 1;
+            if (options.pack_window > 0) {
+                var start: usize = 0;
+                while (start < doc.tokens.len) {
+                    const remaining = if (options.target_positions > 0) options.target_positions - positions else options.pack_window;
+                    const end = @min(packed_tokens.len, remaining + 1);
+                    const take = @min(doc.tokens.len - start, end - packed_len);
+                    @memcpy(packed_tokens[packed_len..][0..take], doc.tokens[start..][0..take]);
+                    @memcpy(packed_roles[packed_len..][0..take], doc.roles[start..][0..take]);
+                    start += take;
+                    packed_len += take;
+                    if (packed_len == end) {
+                        try writer.add(packed_tokens[0..packed_len], packed_roles[0..packed_len], 0);
+                        positions += packed_len - 1;
+                        written += packed_len;
+                        packed_tokens[0] = packed_tokens[packed_len - 1];
+                        packed_roles[0] = packed_roles[packed_len - 1];
+                        packed_len = 1;
+                        if (options.target_positions > 0 and positions == options.target_positions) break;
+                    }
                 }
+            } else {
+                written += doc.tokens.len;
+                positions += doc.tokens.len - 1;
+                try writer.add(doc.tokens, doc.roles, doc.category);
             }
-        } else if (object.get("conversations")) |value| {
-            if (value == .array) {
-                for (value.array.items) |item| {
-                    if (try parseMessage(alloc, item)) |message| try messages.append(alloc, message);
-                }
-            }
+            if (documents % 10000 == 0) try printer.print("prepared {d} documents, {d} target positions\n", .{ documents, positions });
+            if (options.target_positions > 0 and positions == options.target_positions) break;
         }
-        if (object.get("text")) |value| {
-            if (value == .string) plain_text = try text_mod.normalize(alloc, value.string);
-        } else if (object.get("content")) |value| {
-            if (value == .string) plain_text = try text_mod.normalize(alloc, value.string);
-        }
-        if (messages.items.len == 0 and plain_text == null) continue;
-        var hash_state = std.hash.Wyhash.init(0x9E3779B97F4A7C15);
-        tokens.clearRetainingCapacity();
-        roles.clearRetainingCapacity();
-        try tokens.append(alloc, cfg.bos_token);
-        try roles.append(alloc, cfg.role_text);
-        if (messages.items.len > 0) {
-            var hungarian = false;
-            for (messages.items) |message| {
-                if (looksHungarian(message.content)) hungarian = true;
-                hash_state.update(message.content);
-                const role = roleOf(message.role);
-                try tokens.append(alloc, cfg.sep_token);
-                try roles.append(alloc, role);
-                const before = tokens.items.len;
-                try vocab.encodeChunks(&tokens, alloc, message.content);
-                try roles.resize(alloc, tokens.items.len);
-                @memset(roles.items[before..], role);
-                try tokens.append(alloc, cfg.sep_token);
-                try roles.append(alloc, role);
-            }
-            if (category == 0) category = if (hungarian) 2 else 1;
-        } else {
-            const body = plain_text.?;
-            hash_state.update(body);
-            const before = tokens.items.len;
-            try vocab.encodeChunks(&tokens, alloc, body);
-            try roles.resize(alloc, tokens.items.len);
-            @memset(roles.items[before..], cfg.role_text);
-            if (category == 0) category = if (looksHungarian(body)) 2 else 0;
-        }
-        try tokens.append(alloc, cfg.eos_token);
-        try roles.append(alloc, cfg.role_text);
-        if (options.dedupe) {
-            const digest = hash_state.final();
-            if (seen.contains(digest)) continue;
-            try seen.put(alloc, digest, {});
-        }
-        documents += 1;
-        if (options.pack_window > 0) {
-            var start: usize = 0;
-            while (start < tokens.items.len) {
-                const remaining = if (options.target_positions > 0) options.target_positions - positions else options.pack_window;
-                const end = @min(packed_tokens.len, remaining + 1);
-                const take = @min(tokens.items.len - start, end - packed_len);
-                @memcpy(packed_tokens[packed_len..][0..take], tokens.items[start..][0..take]);
-                @memcpy(packed_roles[packed_len..][0..take], roles.items[start..][0..take]);
-                start += take;
-                packed_len += take;
-                if (packed_len == end) {
-                    try writer.add(packed_tokens[0..packed_len], packed_roles[0..packed_len], 0);
-                    positions += packed_len - 1;
-                    written += packed_len;
-                    packed_tokens[0] = packed_tokens[packed_len - 1];
-                    packed_roles[0] = packed_roles[packed_len - 1];
-                    packed_len = 1;
-                    if (options.target_positions > 0 and positions == options.target_positions) break;
-                }
-            }
-        } else {
-            written += tokens.items.len;
-            positions += tokens.items.len - 1;
-            try writer.add(tokens.items, roles.items, category);
-        }
-        if (documents % 10000 == 0) try printer.print("prepared {d} documents, {d} target positions\n", .{ documents, positions });
-        if (options.target_positions > 0 and positions == options.target_positions) break;
     }
     if (packed_len > 1) {
         try writer.add(packed_tokens[0..packed_len], packed_roles[0..packed_len], 0);

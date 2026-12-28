@@ -403,6 +403,9 @@ pub const PrepareOptions = struct {
     shard_tokens: u64 = 8_000_000,
     sample_bytes: usize = 32 * 1024 * 1024,
     dedupe: bool = true,
+    vocab_sample: ?[]const u8 = null,
+    pack_window: u32 = 0,
+    target_positions: u64 = 0,
 };
 
 const JsonDoc = struct {
@@ -452,7 +455,7 @@ fn looksHungarian(bytes: []const u8) bool {
 }
 
 pub fn prepare(alloc: std.mem.Allocator, options: PrepareOptions, printer: anytype) !void {
-    const sample_file = try io.open(options.corpus);
+    const sample_file = try io.open(options.vocab_sample orelse options.corpus);
     const sample = try alloc.alloc(u8, options.sample_bytes);
     defer alloc.free(sample);
     const sample_len = blk: {
@@ -473,16 +476,23 @@ pub fn prepare(alloc: std.mem.Allocator, options: PrepareOptions, printer: anyty
     defer writer.deinit();
     var seen: std.AutoHashMapUnmanaged(u64, void) = .{};
     defer seen.deinit(alloc);
-    const file = try io.open(options.corpus);
-    defer file.close();
+    const from_stdin = std.mem.eql(u8, options.corpus, "-");
+    const file = if (from_stdin) std.io.getStdIn() else try io.open(options.corpus);
+    defer if (!from_stdin) file.close();
     var buffered = std.io.bufferedReader(file.reader());
     const reader = buffered.reader();
     var tokens: std.ArrayListUnmanaged(u32) = .{};
     defer tokens.deinit(alloc);
     var roles: std.ArrayListUnmanaged(u8) = .{};
     defer roles.deinit(alloc);
+    const packed_tokens = try alloc.alloc(u32, @as(usize, options.pack_window) + 1);
+    defer alloc.free(packed_tokens);
+    const packed_roles = try alloc.alloc(u8, packed_tokens.len);
+    defer alloc.free(packed_roles);
+    var packed_len: usize = 0;
     var documents: u64 = 0;
     var written: u64 = 0;
+    var positions: u64 = 0;
     while (try reader.readUntilDelimiterOrEofAlloc(alloc, '\n', 64 * 1024 * 1024)) |line| {
         defer alloc.free(line);
         if (std.mem.trim(u8, line, " \r\t").len == 0) continue;
@@ -561,13 +571,43 @@ pub fn prepare(alloc: std.mem.Allocator, options: PrepareOptions, printer: anyty
             try seen.put(alloc, digest, {});
         }
         documents += 1;
-        written += tokens.items.len;
-        try writer.add(tokens.items, roles.items, category);
-        if (documents % 1000 == 0) try printer.print("prepared {d} documents, {d} tokens\n", .{ documents, written });
+        if (options.pack_window > 0) {
+            var start: usize = 0;
+            while (start < tokens.items.len) {
+                const remaining = if (options.target_positions > 0) options.target_positions - positions else options.pack_window;
+                const end = @min(packed_tokens.len, remaining + 1);
+                const take = @min(tokens.items.len - start, end - packed_len);
+                @memcpy(packed_tokens[packed_len..][0..take], tokens.items[start..][0..take]);
+                @memcpy(packed_roles[packed_len..][0..take], roles.items[start..][0..take]);
+                start += take;
+                packed_len += take;
+                if (packed_len == end) {
+                    try writer.add(packed_tokens[0..packed_len], packed_roles[0..packed_len], 0);
+                    positions += packed_len - 1;
+                    written += packed_len;
+                    packed_tokens[0] = packed_tokens[packed_len - 1];
+                    packed_roles[0] = packed_roles[packed_len - 1];
+                    packed_len = 1;
+                    if (options.target_positions > 0 and positions == options.target_positions) break;
+                }
+            }
+        } else {
+            written += tokens.items.len;
+            positions += tokens.items.len - 1;
+            try writer.add(tokens.items, roles.items, category);
+        }
+        if (documents % 10000 == 0) try printer.print("prepared {d} documents, {d} target positions\n", .{ documents, positions });
+        if (options.target_positions > 0 and positions == options.target_positions) break;
     }
+    if (packed_len > 1) {
+        try writer.add(packed_tokens[0..packed_len], packed_roles[0..packed_len], 0);
+        written += packed_len;
+        positions += packed_len - 1;
+    }
+    if (positions < options.target_positions) return error.InsufficientCorpus;
     try writer.flushAll();
     const index_path = try std.fs.path.join(alloc, &.{ options.out_dir, "index.bin" });
     defer alloc.free(index_path);
     try index.save(index_path);
-    try printer.print("prepared {d} documents, {d} tokens, vocabulary {d}, shards {d}\n", .{ documents, written, vocab.size(), index.entries.items.len });
+    try printer.print("prepared {d} documents, {d} tokens, {d} target positions, vocabulary {d}, shards {d}\n", .{ documents, written, positions, vocab.size(), index.entries.items.len });
 }
